@@ -1,0 +1,9 @@
+/// `droid_driver`: Unix control socket protocol (`ctrl.sock`) & ASCII-to-evdev keymap.
+Package {
+    name: "droid_driver"
+    deps: [
+        Dep { name: "droid_sys" },
+        Dep { name: "droid_runtime" },
+        Dep { name: "droid_wayland" },
+    ]
+}

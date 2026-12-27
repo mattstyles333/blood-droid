@@ -1,0 +1,376 @@
+// `droid_cli`: real standalone Wayland + Bridge demo client process.
+namespace droid_cli
+
+pub struct DemoState {
+    pub width: u32
+    pub height: u32
+    pub active_pkg: str
+    pub active_activity: str
+    pub installed_count: u32
+    pub tap_count: u32
+    pub last_tap_x: i32
+    pub last_tap_y: i32
+    pub has_tap: bool
+    pub key_count: u32
+    pub last_key: u32
+    pub logs: Vec<str>
+    pub dirty: bool
+}
+
+priv fn DemoState.new(width: u32, height: u32) -> DemoState {
+    let logs: Vec<str> = []
+    logs.push("I/SystemServer: blood-droid demo client started")
+    DemoState {
+        width: width
+        height: height
+        active_pkg: "com.blood.launcher"
+        active_activity: ".Home"
+        installed_count: 0
+        tap_count: 0
+        last_tap_x: (width / 2).to_i32()
+        last_tap_y: (height / 2).to_i32()
+        has_tap: false
+        key_count: 0
+        last_key: 0
+        logs: logs
+        dirty: true
+    }
+}
+
+priv fn DemoState.log(mut s: DemoState, line: str) {
+    if (s.logs.len() >= 128) {
+        let kept: Vec<str> = []
+        for i in 1..s.logs.len() {
+            kept.push(s.logs[i].clone())
+        }
+        s.logs = kept
+    }
+    s.logs.push(line.clone())
+}
+
+priv fn put_px(mut buf: [u8], w: u32, h: u32, x: i32, y: i32, r: u8, g: u8, b: u8) {
+    if (x < 0 || y < 0) {
+        return
+    }
+    let ux = x.to_u32()
+    let uy = y.to_u32()
+    if (ux >= w || uy >= h) {
+        return
+    }
+    let off = (uy.to_u64() * w.to_u64() + ux.to_u64()) * 4
+    if (off + 3 >= buf.len()) {
+        return
+    }
+    // ARGB8888 little-endian: B, G, R, A
+    buf[off] = b
+    buf[off + 1] = g
+    buf[off + 2] = r
+    buf[off + 3] = 255
+}
+
+priv fn fill_rect(mut buf: [u8], w: u32, h: u32, x0: i32, y0: i32, rw: i32, rh: i32, r: u8, g: u8, b: u8) {
+    if (rw <= 0 || rh <= 0) {
+        return
+    }
+    for dy in 0..rh {
+        for dx in 0..rw {
+            put_px(mut buf, w, h, x0 + dx, y0 + dy, r, g, b)
+        }
+    }
+}
+
+priv fn fill_circle(mut buf: [u8], w: u32, h: u32, cx: i32, cy: i32, rad: i32, r: u8, g: u8, b: u8) {
+    let r2 = rad * rad
+    for dy in -rad..(rad + 1) {
+        for dx in -rad..(rad + 1) {
+            if (dx * dx + dy * dy <= r2) {
+                put_px(mut buf, w, h, cx + dx, cy + dy, r, g, b)
+            }
+        }
+    }
+}
+
+priv fn render_demo_frame(st: DemoState) -> Vec<u8> {
+    let w = st.width
+    let h = st.height
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let total = w.to_u64() * h.to_u64() * 4
+    let buf: Vec<u8> = Vec.with_capacity(total)
+    for _i in 0..total {
+        buf.push(0)
+    }
+
+    // Dark slate background (#12151f)
+    fill_rect(mut buf.items.slice_mut(0, total), w, h, 0, 0, wi, hi, 18, 21, 31)
+
+    // Top status bar (#1f2937)
+    fill_rect(mut buf.items.slice_mut(0, total), w, h, 0, 0, wi, 28, 31, 41, 55)
+    // Status bar indicator dots (signal, wifi, battery)
+    fill_rect(mut buf.items.slice_mut(0, total), w, h, wi - 56, 10, 8, 8, 74, 222, 128)
+    fill_rect(mut buf.items.slice_mut(0, total), w, h, wi - 40, 10, 10, 8, 148, 163, 184)
+    fill_rect(mut buf.items.slice_mut(0, total), w, h, wi - 24, 9, 14, 10, 226, 232, 240)
+
+    // App header card (color shifts when an app is launched)
+    let is_demo_app = st.active_pkg == "com.blood.demo"
+    let hdr_r: u8 = if (is_demo_app) { 37 } else { 51 }
+    let hdr_g: u8 = if (is_demo_app) { 99 } else { 65 }
+    let hdr_b: u8 = if (is_demo_app) { 235 } else { 85 }
+    fill_rect(mut buf.items.slice_mut(0, total), w, h, 16, 44, wi - 32, 76, hdr_r, hdr_g, hdr_b)
+    // App icon badge
+    fill_rect(mut buf.items.slice_mut(0, total), w, h, 32, 60, 44, 44, 255, 255, 255)
+    fill_rect(mut buf.items.slice_mut(0, total), w, h, 42, 70, 24, 24, hdr_r, hdr_g, hdr_b)
+    // Header text placeholder bars
+    fill_rect(mut buf.items.slice_mut(0, total), w, h, 92, 66, wi - 132, 14, 241, 245, 249)
+    fill_rect(mut buf.items.slice_mut(0, total), w, h, 92, 90, (wi - 132) / 2, 10, 191, 219, 254)
+
+    // Main interactive button card
+    let btn_y = hi / 2 - 48
+    let btn_r: u8 = if (st.tap_count > 0) { 16 } else { 30 }
+    let btn_g: u8 = if (st.tap_count > 0) { 185 } else { 41 }
+    let btn_b: u8 = if (st.tap_count > 0) { 129 } else { 59 }
+    fill_rect(mut buf.items.slice_mut(0, total), w, h, 24, btn_y, wi - 48, 96, btn_r, btn_g, btn_b)
+    fill_rect(mut buf.items.slice_mut(0, total), w, h, 64, btn_y + 38, wi - 128, 20, 248, 250, 252)
+
+    // Tap counter visual pips
+    let max_pips: u32 = if (st.tap_count > 10) { 10 } else { st.tap_count }
+    for p in 0..max_pips {
+        let px = 28 + p.to_i32() * 28
+        fill_circle(mut buf.items.slice_mut(0, total), w, h, px, btn_y + 124, 8, 52, 211, 153)
+    }
+
+    // Typed-text visual character blocks
+    let max_keys: u32 = if (st.key_count > 16) { 16 } else { st.key_count }
+    fill_rect(mut buf.items.slice_mut(0, total), w, h, 24, hi - 140, wi - 48, 56, 30, 41, 59)
+    for k in 0..max_keys {
+        let kx = 36 + k.to_i32() * 18
+        fill_rect(mut buf.items.slice_mut(0, total), w, h, kx, hi - 122, 12, 20, 251, 191, 36)
+    }
+
+    // Tap ripple marker at the exact last tap coordinate
+    if (st.has_tap) {
+        fill_circle(mut buf.items.slice_mut(0, total), w, h, st.last_tap_x, st.last_tap_y, 26, 250, 204, 21)
+        fill_circle(mut buf.items.slice_mut(0, total), w, h, st.last_tap_x, st.last_tap_y, 12, 239, 68, 68)
+    }
+
+    // Bottom navigation pill
+    fill_rect(mut buf.items.slice_mut(0, total), w, h, wi / 2 - 56, hi - 20, 112, 6, 148, 163, 184)
+
+    buf
+}
+
+priv fn build_logcat_text(logs: Vec<str>, max_lines: u32) -> str {
+    let n = logs.len()
+    let cap = max_lines.to_u64()
+    let start: u64 = if (cap == 0 || n <= cap) { 0 } else { n - cap }
+    let out = ""
+    for i in start..n {
+        if (!out.is_empty()) {
+            out.push("\n")
+        }
+        out.push(logs[i].clone())
+    }
+    out
+}
+
+priv fn ack(mut br: droid_runtime.BridgeClient, req_id: u64, output: str) needs { droid_sys.Sys } {
+    if (req_id == 0) {
+        return
+    }
+    let _s = try {
+        br.send(.CmdReply { req_id: req_id, ok: true, output: output.clone(), error: "" })?
+        true
+    } catch { _ => false }
+}
+
+pub fn run_demo_client(run_dir: str, width: u32, height: u32) -> u8 needs { droid_sys.Sys, std.sys.Stdio } {
+    if (width < 64 || width > 4096 || height < 64 || height > 4096) {
+        let _ = std.sys.Stdio.eprintln("demo-client: display dimensions must be in 64..=4096, got ${width}x${height}")
+        return 1
+    }
+    let wl_path = "${run_dir}/wayland-0"
+    let br_path = "${run_dir}/bridge.sock"
+
+    let wl = try {
+        droid_wayland.WaylandClient.connect(wl_path, "com.blood.demo", "blood-droid demo", width, height)?
+    } catch {
+        _ => {
+            let _ = std.sys.Stdio.eprintln("demo-client: failed to connect to ${wl_path}")
+            return 1
+        }
+    }
+
+    let br = try {
+        droid_runtime.BridgeClient.connect(br_path)?
+    } catch {
+        _ => {
+            let _ = std.sys.Stdio.eprintln("demo-client: failed to connect to ${br_path}")
+            droid_wayland.WaylandClient.close(move wl)
+            return 1
+        }
+    }
+
+    let st = DemoState.new(width, height)
+
+    // Commit initial frame immediately so daemon has a non-blank surface ready.
+    let init_rgba = render_demo_frame(st)
+    let _c0 = try {
+        wl.commit_rgba(init_rgba.view_of())?
+    } catch {
+        _ => 0
+    }
+    st.dirty = false
+
+    // Main event loop
+    let running = true
+    while (running) {
+        let wl_evts = try {
+            wl.poll_events(5)?
+        } catch {
+            _ => {
+                running = false
+                []
+            }
+        }
+        for i in 0..wl_evts.len() {
+            match (wl_evts[i]) {
+                .Touch { action, id, x, y } => {
+                    let _ = id
+                    match (action) {
+                        .Down => {
+                            st.tap_count += 1
+                            st.last_tap_x = x
+                            st.last_tap_y = y
+                            st.has_tap = true
+                            st.log("I/Input: touch down (${x}, ${y}) count=${st.tap_count}")
+                            st.dirty = true
+                        }
+                        .Motion => {
+                            st.last_tap_x = x
+                            st.last_tap_y = y
+                            st.has_tap = true
+                            st.dirty = true
+                        }
+                        .Up => {
+                            st.log("I/Input: touch up (${x}, ${y})")
+                        }
+                        .Cancel => {}
+                    }
+                }
+                .Key { keycode, pressed } => {
+                    if (pressed) {
+                        st.key_count += 1
+                        st.last_key = keycode
+                        st.log("I/Input: key press code=${keycode} total=${st.key_count}")
+                        st.dirty = true
+                    }
+                }
+                .Pointer { .. } => {}
+            }
+        }
+
+        let br_opt = try {
+            br.recv(5)?
+        } catch {
+            _ => {
+                running = false
+                .None
+            }
+        }
+        if (br_opt is .Some(msg)) {
+            match (msg) {
+                .InstallApk { req_id, path, replace } => {
+                    let _ = replace
+                    st.installed_count += 1
+                    st.log("I/PackageManager: installed ${path}")
+                    let _s = try {
+                        br.send(.InstallReply { req_id: req_id, ok: true, package_id: "com.blood.demo", error: "" })?
+                        true
+                    } catch { _ => false }
+                }
+                .LaunchIntent { req_id, package_id, activity, uri } => {
+                    let _ = uri
+                    st.active_pkg = package_id.clone()
+                    st.active_activity = activity.clone()
+                    st.log("I/ActivityManager: launched ${package_id}/${activity}")
+                    st.dirty = true
+                    ack(mut br, req_id, "")
+                }
+                .ForceStop { req_id, package_id } => {
+                    st.log("I/ActivityManager: force-stopped ${package_id}")
+                    if (st.active_pkg == package_id) {
+                        st.active_pkg = "com.blood.launcher"
+                        st.active_activity = ".Home"
+                    }
+                    st.dirty = true
+                    ack(mut br, req_id, "")
+                }
+                .LogcatReq { req_id, lines, .. } => {
+                    let text = build_logcat_text(st.logs, lines)
+                    let _s = try {
+                        br.send(.LogcatReply { req_id: req_id, text: text })?
+                        true
+                    } catch { _ => false }
+                }
+                .Ping(seq) => {
+                    let _s = try {
+                        br.send(.Pong(seq))?
+                        true
+                    } catch { _ => false }
+                }
+                .InputEvent { req_id, .. } => ack(mut br, req_id, "")
+                .UninstallPkg { req_id, package_id } => {
+                    st.log("I/PackageManager: uninstalled ${package_id}")
+                    ack(mut br, req_id, "Success")
+                }
+                .ClearData { req_id, package_id } => {
+                    st.log("I/PackageManager: cleared ${package_id}")
+                    ack(mut br, req_id, "Success")
+                }
+                .ShellExec { req_id, command, .. } => ack(mut br, req_id, "demo-client: ${command}")
+                .UiDump { req_id } => ack(mut br, req_id, "<hierarchy rotation=\"0\"/>")
+                .AppsReq { req_id } => {
+                    let apps: Vec<droid_runtime.AndroidApp> = []
+                    apps.push(droid_runtime.AndroidApp { package_id: "com.blood.demo", label: "blood-droid demo", activity: ".MainActivity" })
+                    let _s = try {
+                        br.send(.AppList(move apps))?
+                        true
+                    } catch { _ => false }
+                    ack(mut br, req_id, "")
+                }
+                .ClipboardSync { req_id, .. } => ack(mut br, req_id, "")
+                .PolicySync { .. } => {
+                    let _s = try {
+                        br.send(.PolicyApplied { ok: true, error: "" })?
+                        true
+                    } catch { _ => false }
+                }
+                .CaptureReq { req_id, .. } => {
+                    let _s = try {
+                        br.send(.CaptureReply { req_id: req_id, ok: false, error: "demo-client uses wayland" })?
+                        true
+                    } catch { _ => false }
+                }
+                _ => {}
+            }
+        }
+
+        if (st.dirty && running) {
+            let rgba = render_demo_frame(st)
+            let _ok = try {
+                let _seq = wl.commit_rgba(rgba.view_of())?
+                true
+            } catch {
+                _ => {
+                    running = false
+                    false
+                }
+            }
+            st.dirty = false
+        }
+    }
+
+    br.close()
+    droid_wayland.WaylandClient.close(move wl)
+    0
+}

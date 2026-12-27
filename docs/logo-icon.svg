@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="blood-droid">
+<rect x="1" y="1" width="126" height="126" rx="28" fill="#0d1117" stroke="#2b3545" stroke-width="2"/>
+<rect x="15" y="15" width="98" height="98" rx="23" fill="none" stroke="#3b82f6" stroke-width="6"/>
+<path fill="none" stroke="#e63946" stroke-width="6" stroke-linecap="round" d="M48 45L39 32M80 45L89 32"/>
+<path fill="#e63946" d="M34 70A30 30 0 0 1 94 70Z"/>
+<circle cx="51" cy="56.5" r="5" fill="#f8fafc"/>
+<circle cx="77" cy="56.5" r="5" fill="#f8fafc"/>
+<rect x="34" y="76" width="60" height="9" rx="4.5" fill="#eef2f7"/>
+<rect x="34" y="90" width="60" height="9" rx="4.5" fill="#e63946"/>
+</svg>

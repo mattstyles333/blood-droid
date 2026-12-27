@@ -1,0 +1,221 @@
+// `droid_driver`: ASCII-to-Linux-evdev keymap (`<linux/input-event-codes.h>`) and
+// evdev-to-Android keycodes (`android.view.KeyEvent`).
+namespace droid_driver
+
+priv const MAX_ENCODE_CHARS: u64 = 1024
+
+@derive(Copy)
+pub struct Keymap {}
+
+/// Map a printable ASCII byte or control character to its Linux evdev keycode.
+pub fn Keymap.ascii_to_evdev(ch: u8) -> Option<u32> {
+    let lower = if (ch >= 'A' && ch <= 'Z') { ch + 32 } else { ch }
+    if (lower == 'a') { return .Some(30) }
+    if (lower == 'b') { return .Some(48) }
+    if (lower == 'c') { return .Some(46) }
+    if (lower == 'd') { return .Some(32) }
+    if (lower == 'e') { return .Some(18) }
+    if (lower == 'f') { return .Some(33) }
+    if (lower == 'g') { return .Some(34) }
+    if (lower == 'h') { return .Some(35) }
+    if (lower == 'i') { return .Some(23) }
+    if (lower == 'j') { return .Some(36) }
+    if (lower == 'k') { return .Some(37) }
+    if (lower == 'l') { return .Some(38) }
+    if (lower == 'm') { return .Some(50) }
+    if (lower == 'n') { return .Some(49) }
+    if (lower == 'o') { return .Some(24) }
+    if (lower == 'p') { return .Some(25) }
+    if (lower == 'q') { return .Some(16) }
+    if (lower == 'r') { return .Some(19) }
+    if (lower == 's') { return .Some(31) }
+    if (lower == 't') { return .Some(20) }
+    if (lower == 'u') { return .Some(22) }
+    if (lower == 'v') { return .Some(47) }
+    if (lower == 'w') { return .Some(17) }
+    if (lower == 'x') { return .Some(45) }
+    if (lower == 'y') { return .Some(21) }
+    if (lower == 'z') { return .Some(44) }
+    if (ch == '1') { return .Some(2) }
+    if (ch == '2') { return .Some(3) }
+    if (ch == '3') { return .Some(4) }
+    if (ch == '4') { return .Some(5) }
+    if (ch == '5') { return .Some(6) }
+    if (ch == '6') { return .Some(7) }
+    if (ch == '7') { return .Some(8) }
+    if (ch == '8') { return .Some(9) }
+    if (ch == '9') { return .Some(10) }
+    if (ch == '0') { return .Some(11) }
+    if (ch == ' ') { return .Some(57) }
+    if (ch == '\n' || ch == '\r') { return .Some(28) }
+    if (ch == '\t') { return .Some(15) }
+    if (ch == 8 || ch == 127) { return .Some(14) }
+    if (ch == '-') { return .Some(12) }
+    if (ch == '=') { return .Some(13) }
+    if (ch == '[') { return .Some(26) }
+    if (ch == ']') { return .Some(27) }
+    if (ch == ';') { return .Some(39) }
+    if (ch == '\'') { return .Some(40) }
+    if (ch == ',') { return .Some(51) }
+    if (ch == '.') { return .Some(52) }
+    if (ch == '/') { return .Some(53) }
+    if (ch == '\\') { return .Some(43) }
+    .None
+}
+
+/// Map an ASCII byte to `(evdev keycode, needs Shift)` on a US layout.
+pub fn Keymap.ascii_to_evdev_shifted(ch: u8) -> Option<(u32, bool)> {
+    if (ch >= 'A' && ch <= 'Z') {
+        let .Some(code) = Keymap.ascii_to_evdev(ch) else { return .None }
+        return .Some((code, true))
+    }
+    if (ch == '`') { return .Some((41, false)) }
+    if (ch == '!') { return .Some((2, true)) }
+    if (ch == '@') { return .Some((3, true)) }
+    if (ch == '#') { return .Some((4, true)) }
+    if (ch == '$') { return .Some((5, true)) }
+    if (ch == '%') { return .Some((6, true)) }
+    if (ch == '^') { return .Some((7, true)) }
+    if (ch == '&') { return .Some((8, true)) }
+    if (ch == '*') { return .Some((9, true)) }
+    if (ch == '(') { return .Some((10, true)) }
+    if (ch == ')') { return .Some((11, true)) }
+    if (ch == '_') { return .Some((12, true)) }
+    if (ch == '+') { return .Some((13, true)) }
+    if (ch == '{') { return .Some((26, true)) }
+    if (ch == '}') { return .Some((27, true)) }
+    if (ch == '|') { return .Some((43, true)) }
+    if (ch == ':') { return .Some((39, true)) }
+    if (ch == '"') { return .Some((40, true)) }
+    if (ch == '<') { return .Some((51, true)) }
+    if (ch == '>') { return .Some((52, true)) }
+    if (ch == '?') { return .Some((53, true)) }
+    if (ch == '~') { return .Some((41, true)) }
+    let .Some(code) = Keymap.ascii_to_evdev(ch) else { return .None }
+    .Some((code, false))
+}
+
+/// Convert up to 1024 ASCII bytes of `text` to `(evdev keycode, needs Shift)`.
+pub fn Keymap.encode_text(text: str) -> Vec<(u32, bool)> {
+    let limit = if (text.len() > MAX_ENCODE_CHARS) { MAX_ENCODE_CHARS } else { text.len() }
+    let out: Vec<(u32, bool)> = Vec.with_capacity(limit)
+    for i in 0..limit {
+        let .Some(key) = Keymap.ascii_to_evdev_shifted(text.byte(i)) else { continue }
+        out.push(key)
+    }
+    out
+}
+
+/// Parse a key name (`back`, `home`, ...) or a numeric Linux evdev code.
+pub fn Keymap.parse_key_name(s: str) -> Option<u32> {
+    if (s == "back") { return .Some(158) }
+    if (s == "home") { return .Some(102) }
+    if (s == "enter") { return .Some(28) }
+    if (s == "del") { return .Some(14) }
+    if (s == "esc") { return .Some(1) }
+    if (s == "tab") { return .Some(15) }
+    if (s == "space") { return .Some(57) }
+    if (s == "up") { return .Some(103) }
+    if (s == "down") { return .Some(108) }
+    if (s == "left") { return .Some(105) }
+    if (s == "right") { return .Some(106) }
+    if (s == "power") { return .Some(116) }
+    if (s == "volup") { return .Some(115) }
+    if (s == "voldown") { return .Some(114) }
+    if (s == "menu") { return .Some(139) }
+    let code = std.num.parse_u64(s) catch { _ => { return .None } }
+    // KEY_MAX is 0x2ff; 0 is KEY_RESERVED.
+    if (code == 0 || code > 767) { .None } else { .Some(code.to_u32()) }
+}
+
+/// Map a Linux evdev keycode to an Android keycode; 0 (`KEYCODE_UNKNOWN`) if unmapped.
+pub fn Keymap.evdev_to_android_keycode(evdev: u32) -> u32 {
+    if (evdev == 1) { return 111 }
+    if (evdev == 2) { return 8 }
+    if (evdev == 3) { return 9 }
+    if (evdev == 4) { return 10 }
+    if (evdev == 5) { return 11 }
+    if (evdev == 6) { return 12 }
+    if (evdev == 7) { return 13 }
+    if (evdev == 8) { return 14 }
+    if (evdev == 9) { return 15 }
+    if (evdev == 10) { return 16 }
+    if (evdev == 11) { return 7 }
+    if (evdev == 12) { return 69 }
+    if (evdev == 13) { return 70 }
+    if (evdev == 14) { return 67 }
+    if (evdev == 15) { return 61 }
+    if (evdev == 16) { return 45 }
+    if (evdev == 17) { return 51 }
+    if (evdev == 18) { return 33 }
+    if (evdev == 19) { return 46 }
+    if (evdev == 20) { return 48 }
+    if (evdev == 21) { return 53 }
+    if (evdev == 22) { return 49 }
+    if (evdev == 23) { return 37 }
+    if (evdev == 24) { return 43 }
+    if (evdev == 25) { return 44 }
+    if (evdev == 26) { return 71 }
+    if (evdev == 27) { return 72 }
+    if (evdev == 28) { return 66 }
+    if (evdev == 29) { return 113 }
+    if (evdev == 30) { return 29 }
+    if (evdev == 31) { return 47 }
+    if (evdev == 32) { return 32 }
+    if (evdev == 33) { return 34 }
+    if (evdev == 34) { return 35 }
+    if (evdev == 35) { return 36 }
+    if (evdev == 36) { return 38 }
+    if (evdev == 37) { return 39 }
+    if (evdev == 38) { return 40 }
+    if (evdev == 39) { return 74 }
+    if (evdev == 40) { return 75 }
+    if (evdev == 41) { return 68 }
+    if (evdev == 42) { return 59 }
+    if (evdev == 43) { return 73 }
+    if (evdev == 44) { return 54 }
+    if (evdev == 45) { return 52 }
+    if (evdev == 46) { return 31 }
+    if (evdev == 47) { return 50 }
+    if (evdev == 48) { return 30 }
+    if (evdev == 49) { return 42 }
+    if (evdev == 50) { return 41 }
+    if (evdev == 51) { return 55 }
+    if (evdev == 52) { return 56 }
+    if (evdev == 53) { return 76 }
+    if (evdev == 54) { return 60 }
+    if (evdev == 56) { return 57 }
+    if (evdev == 57) { return 62 }
+    if (evdev == 58) { return 115 }
+    if (evdev == 59) { return 131 }
+    if (evdev == 60) { return 132 }
+    if (evdev == 61) { return 133 }
+    if (evdev == 62) { return 134 }
+    if (evdev == 63) { return 135 }
+    if (evdev == 64) { return 136 }
+    if (evdev == 65) { return 137 }
+    if (evdev == 66) { return 138 }
+    if (evdev == 67) { return 139 }
+    if (evdev == 68) { return 140 }
+    if (evdev == 87) { return 141 }
+    if (evdev == 88) { return 142 }
+    if (evdev == 97) { return 114 }
+    if (evdev == 100) { return 58 }
+    if (evdev == 102) { return 3 }
+    if (evdev == 103) { return 19 }
+    if (evdev == 104) { return 92 }
+    if (evdev == 105) { return 21 }
+    if (evdev == 106) { return 22 }
+    if (evdev == 107) { return 123 }
+    if (evdev == 108) { return 20 }
+    if (evdev == 109) { return 93 }
+    if (evdev == 110) { return 124 }
+    if (evdev == 111) { return 112 }
+    if (evdev == 113) { return 164 }
+    if (evdev == 114) { return 25 }
+    if (evdev == 115) { return 24 }
+    if (evdev == 116) { return 26 }
+    if (evdev == 139) { return 82 }
+    if (evdev == 158) { return 4 }
+    0
+}

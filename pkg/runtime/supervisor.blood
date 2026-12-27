@@ -1,0 +1,293 @@
+// `droid_runtime`: container lifecycle supervisor.
+namespace droid_runtime
+
+// `Sys.docker_ctl` actions.
+priv const DOCKER_PAUSE: i32 = 0
+priv const DOCKER_UNPAUSE: i32 = 1
+priv const DOCKER_STOP: i32 = 2
+priv const DOCKER_RUNNING: i32 = 3
+// 0 stopped or missing, 1 running, 2 paused.
+priv const DOCKER_STATE: i32 = 4
+
+pub struct Supervisor {
+    pub config: DroidConfig
+    pub state: ContainerState
+    pub freeze_count: u64
+    pub thaw_count: u64
+    pub policy: FirewallPolicy
+    priv pid: i32
+    priv started_at_ns: u64
+    priv crashes: u64
+}
+
+pub fn Supervisor.new() -> Supervisor {
+    Supervisor.with_config(DroidConfig.default(), FirewallPolicy.default_deny())
+}
+
+pub fn Supervisor.with_config(config: DroidConfig, policy: FirewallPolicy) -> Supervisor {
+    Supervisor {
+        config: config.clone()
+        state: .Stopped
+        freeze_count: 0
+        thaw_count: 0
+        policy: policy
+        pid: -1
+        started_at_ns: 0
+        crashes: 0
+    }
+}
+
+pub fn Supervisor.checked_memory_high_bytes(s: Supervisor) -> u64 {
+    let max_mb = std.u64.MAX / (1024 * 1024)
+    let clamped_mb = if s.config.memory_high_mb > max_mb { max_mb } else { s.config.memory_high_mb }
+    clamped_mb * 1024 * 1024
+}
+
+pub fn Supervisor.start(mut s: Supervisor) -> ContainerState needs { droid_sys.Sys } fails { ContainerError } {
+    if s.state != .Stopped && s.state != .Crashed {
+        fail .InvalidState
+    }
+    if !s.config.container_id.is_empty() {
+        if docker(s.config.container_id, DOCKER_RUNNING)? != 1 {
+            fail .NotRunning
+        }
+        s.state = .Running
+        return .Running
+    }
+    let caps = try {
+        droid_sys.Sys.probe_host_caps()?
+    } catch {
+        e => fail .Sys(e)
+    }
+    if !caps.binderfs_ok {
+        fail .Sys(.Unsupported)
+    }
+    let cg_path = resolve_cgroup_path(s.config)
+    s.state = .Starting
+    let mem_bytes = s.checked_memory_high_bytes()
+    try {
+        droid_sys.Sys.cgroup_create(cg_path, mem_bytes)?
+    } catch {
+        e => {
+            s.state = .Crashed
+            s.crashes += 1
+            fail .Sys(e)
+        }
+    }
+    let _thaw_ok = try_cgroup_freeze(cg_path, false)
+    let spec = droid_sys.NsSpec {
+        rootfs: s.config.rootfs.clone()
+        binder_dir: s.config.binder_dir.clone()
+        runtime_dir: s.config.runtime_dir.clone()
+        cgroup_path: cg_path.clone()
+    }
+    let spawned_pid = try {
+        droid_sys.Sys.spawn_container(spec)?
+    } catch {
+        e => {
+            let _killed = try_cgroup_kill(cg_path)
+            s.pid = -1
+            s.state = .Crashed
+            s.crashes += 1
+            fail .Sys(e)
+        }
+    }
+    if spawned_pid <= 0 {
+        let _killed = try_cgroup_kill(cg_path)
+        s.pid = -1
+        s.state = .Crashed
+        s.crashes += 1
+        fail .Bridge("spawn container failed")
+    }
+    s.pid = spawned_pid
+    s.started_at_ns = droid_sys.Sys.mono_ns()
+    s.state = .Running
+    s.state
+}
+
+pub fn Supervisor.start_with_pid(mut s: Supervisor, spawned_pid: i32) -> ContainerState needs { droid_sys.Sys } fails { ContainerError } {
+    if s.state != .Stopped && s.state != .Crashed {
+        fail .InvalidState
+    }
+    s.state = .Starting
+    if spawned_pid <= 0 {
+        s.pid = -1
+        s.state = .Crashed
+        s.crashes += 1
+        fail .InvalidState
+    }
+    s.pid = spawned_pid
+    s.started_at_ns = droid_sys.Sys.mono_ns()
+    s.state = .Running
+    s.state
+}
+
+pub fn Supervisor.freeze(mut s: Supervisor) -> ContainerState needs { droid_sys.Sys } fails { ContainerError } {
+    if s.state == .Frozen {
+        return .Frozen
+    }
+    if s.state != .Running {
+        fail .InvalidState
+    }
+    if !s.config.container_id.is_empty() {
+        let _ = docker(s.config.container_id, DOCKER_PAUSE)?
+    } else {
+        try {
+            droid_sys.Sys.cgroup_freeze(resolve_cgroup_path(s.config), true)?
+        } catch {
+            e => fail .Sys(e)
+        }
+    }
+    s.state = .Frozen
+    s.freeze_count += 1
+    s.state
+}
+
+pub fn Supervisor.thaw(mut s: Supervisor) -> ContainerState needs { droid_sys.Sys } fails { ContainerError } {
+    if s.state == .Running {
+        return .Running
+    }
+    if s.state != .Frozen {
+        fail .InvalidState
+    }
+    if !s.config.container_id.is_empty() {
+        let _ = docker(s.config.container_id, DOCKER_UNPAUSE)?
+        s.state = .Running
+        s.thaw_count += 1
+        return .Running
+    }
+    let cg_path = resolve_cgroup_path(s.config)
+    // Without a pid there is nothing of ours to kill: only unfreeze.
+    if s.pid > 0 && !droid_sys.Sys.pid_alive(s.pid) {
+        cleanup_container(cg_path, s.pid)
+        s.pid = -1
+        s.state = .Crashed
+        s.crashes += 1
+        fail .NotRunning
+    }
+    try {
+        droid_sys.Sys.cgroup_freeze(cg_path, false)?
+    } catch {
+        e => fail .Sys(e)
+    }
+    s.state = .Running
+    s.thaw_count += 1
+    s.state
+}
+
+pub fn Supervisor.stop(mut s: Supervisor) -> ContainerState needs { droid_sys.Sys } fails { ContainerError } {
+    if s.state == .Stopped {
+        return .Stopped
+    }
+    if !s.config.container_id.is_empty() {
+        if s.state == .Frozen {
+            // `docker rm -f` also removes a paused container, so a failed unpause is not fatal.
+            let _unpaused = try { docker(s.config.container_id, DOCKER_UNPAUSE)? } catch { _ => -1 }
+        }
+        let _ = docker(s.config.container_id, DOCKER_STOP)?
+        s.state = .Stopped
+        return .Stopped
+    }
+    cleanup_container(resolve_cgroup_path(s.config), s.pid)
+    s.pid = -1
+    s.state = .Stopped
+    s.state
+}
+
+pub fn Supervisor.poll_health(mut s: Supervisor) -> ContainerState needs { droid_sys.Sys } {
+    if !s.config.container_id.is_empty() {
+        if s.state == .Running || s.state == .Frozen {
+            // An inspect error or timeout says nothing about the container.
+            let found = try { docker(s.config.container_id, DOCKER_STATE)? } catch { _ => -1 }
+            if found == 0 {
+                s.state = .Crashed
+                s.crashes += 1
+            } else if found == 1 {
+                // Follow an external `docker unpause` / `docker pause`.
+                s.state = .Running
+            } else if found == 2 {
+                s.state = .Frozen
+            }
+        }
+        return s.state
+    }
+    if s.pid > 0 && (s.state == .Running || s.state == .Frozen) {
+        if !droid_sys.Sys.pid_alive(s.pid) {
+            cleanup_container(resolve_cgroup_path(s.config), s.pid)
+            s.pid = -1
+            s.state = .Crashed
+            s.crashes += 1
+        }
+    }
+    s.state
+}
+
+pub fn Supervisor.check_permission(s: Supervisor, perm: Permission) -> bool {
+    Firewall.allows(s.policy, perm)
+}
+
+pub fn Supervisor.set_policy(mut s: Supervisor, policy: FirewallPolicy) {
+    s.policy = policy
+}
+
+pub fn Supervisor.current_pid(s: Supervisor) -> i32 {
+    s.pid
+}
+
+pub fn Supervisor.freeze_stats(s: Supervisor) -> (u64, u64) {
+    (s.freeze_count, s.thaw_count)
+}
+
+pub fn Supervisor.crash_count(s: Supervisor) -> u64 {
+    s.crashes
+}
+
+fn docker(container_id: str, action: i32) -> i32 needs { droid_sys.Sys } fails { ContainerError } {
+    try {
+        droid_sys.Sys.docker_ctl(container_id, action)?
+    } catch {
+        e => fail .Sys(e)
+    }
+}
+
+fn resolve_cgroup_path(config: DroidConfig) -> str {
+    let default_cg = DroidConfig.default().cgroup_path
+    if config.cgroup_path != "" && config.cgroup_path != default_cg {
+        config.cgroup_path.clone()
+    } else if config.cgroup_dir != "" {
+        config.cgroup_dir.clone()
+    } else {
+        config.cgroup_path.clone()
+    }
+}
+
+fn try_cgroup_freeze(cgroup_dir: str, frozen: bool) -> bool needs { droid_sys.Sys } {
+    try {
+        droid_sys.Sys.cgroup_freeze(cgroup_dir, frozen)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+fn try_cgroup_kill(cgroup_dir: str) -> bool needs { droid_sys.Sys } {
+    try {
+        droid_sys.Sys.cgroup_kill(cgroup_dir)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+fn cleanup_container(cgroup_dir: str, pid: i32) needs { droid_sys.Sys } {
+    let _thawed = try_cgroup_freeze(cgroup_dir, false)
+    let _killed = try_cgroup_kill(cgroup_dir)
+    if pid > 0 {
+        let _sig_ok = try {
+            droid_sys.Sys.kill_pid(pid, 9)?
+            true
+        } catch {
+            _ => false
+        }
+    }
+}

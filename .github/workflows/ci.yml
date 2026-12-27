@@ -1,0 +1,101 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_VERSION: "0.0.25"
+  # Blood 0.0.25 linux-x86_64 archive, same pin as the Dockerfile.
+  BLOOD_SHA256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+  BLOOD_CC: clang
+
+jobs:
+  check-and-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # This job builds the host bridge only. Hide the runner's preinstalled NDK;
+      # docker-prove builds the static Android bridges.
+      ANDROID_NDK_HOME: ""
+      ANDROID_HOME: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld libwayland-dev wayland-protocols pkg-config squashfs-tools e2fsprogs
+      - name: Install Blood (SHA-256 verified)
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          echo "${BLOOD_SHA256}  $RUNNER_TEMP/blood.tar.gz" | sha256sum --strict -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock', 'workspace.blood') }}
+          restore-keys: blood-${{ env.BLOOD_VERSION }}-
+      - name: Check shell scripts
+        # bash -n takes one script per call: extra arguments are not parsed.
+        run: for f in scripts/*.sh tools/blood.sh examples/demo-apk/build.sh; do bash -n "$f"; done
+      - name: Fetch, check and lint
+        run: |
+          blood pkg fetch
+          blood check .
+          blood lint .
+      - name: Build
+        run: |
+          mkdir -p build
+          blood build --opt 3 --lto full droid_cli.main -o build/blood-droid
+          blood build droid_tear.main -o build/blood-droid-tear
+          ./bridge/build.sh
+          clang -Wall -Wextra -Werror -O2 tests/wayland_interop_client.c \
+            $(pkg-config --cflags --libs wayland-client) -o build/wayland_interop_client
+          clang -Wall -Wextra -Werror -O2 tests/wayland_bench_client.c -o build/wayland_bench_client
+      - name: Tear self-check and planted bugs
+        run: |
+          out="$(./build/blood-droid-tear --self-check)"; echo "$out"
+          echo "$out" | grep -q 'self-check PASS: 200 trials, 0 violations'
+          for bug in freeze_input_leak perm_leak; do
+            rc=0; out="$(./build/blood-droid-tear --self-check --plant-bug "$bug")" || rc=$?
+            echo "$bug: rc=$rc $out"
+            if [ "$rc" -ne 1 ]; then echo "planted bug $bug was not caught" >&2; exit 1; fi
+            echo "$out" | grep -q 'self-check FAIL'
+          done
+      - name: Proof suite
+        run: BLOOD_DROID_BIN="$PWD/build/blood-droid" ./build/blood-droid proof-suite /tmp/ci-proof
+      - name: CLI regression checks
+        run: |
+          bin="$PWD/build/blood-droid"
+          cd "$(mktemp -d)"
+          timeout 10 "$bin" up --run-dir -h
+          rc=0; timeout 10 "$bin" up --width abc --demo --run-dir "$PWD/run" || rc=$?
+          if [ "$rc" -ne 1 ]; then echo "up --width abc exited $rc, want 1" >&2; exit 1; fi
+          if [ -n "$(ls -A)" ]; then echo "rejected up left files behind: $(ls -A)" >&2; exit 1; fi
+      - name: AOSP strip test
+        run: ./tests/test_strip_aosp.sh
+
+  docker-prove:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker build --target prove .

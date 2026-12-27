@@ -1,0 +1,1623 @@
+// `droid_cli`: unified `blood-droid` CLI & daemon.
+namespace droid_cli
+
+priv fn out_ln(msg: str) needs { std.sys.Stdio } {
+    let _ = try {
+        let line = "${msg}\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+        true
+    } catch { _ => false }
+}
+
+priv fn default_run_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("BLOOD_DROID_RUN_DIR") ?? "/tmp/blood-droid-run"
+}
+
+priv fn parse_u32_strict(s: str) -> Option<u32> {
+    let v = std.num.parse_u64(s) catch { _ => { return .None } }
+    if (v > 4294967295) { .None } else { .Some(v.to_u32()) }
+}
+
+priv fn parse_i32_strict(s: str) -> Option<i32> {
+    let v = std.num.parse_i64(s) catch { _ => { return .None } }
+    if (v < -2147483648 || v > 2147483647) { .None } else { .Some(v.to_i32()) }
+}
+
+/// The value of a numeric flag, `fallback` when absent, `.None` when not a number.
+priv fn u32_flag(args: [str], flag: str, fallback: u32) -> Option<u32> {
+    if (find_flag(args, flag) is .Some(v)) { parse_u32_strict(v) } else { .Some(fallback) }
+}
+
+priv fn i32_flag(args: [str], flag: str, fallback: i32) -> Option<i32> {
+    if (find_flag(args, flag) is .Some(v)) { parse_i32_strict(v) } else { .Some(fallback) }
+}
+
+priv fn parse_perm(name: str) -> Option<droid_runtime.Permission> {
+    if (name == "camera") { return .Some(.Camera) }
+    if (name == "mic") { return .Some(.Mic) }
+    if (name == "gps") { return .Some(.Gps) }
+    if (name == "clipboard") { return .Some(.Clipboard) }
+    if (name == "contacts") { return .Some(.Contacts) }
+    if (name == "notifications") { return .Some(.Notifications) }
+    .None
+}
+
+priv fn state_name(st: droid_runtime.ContainerState) -> str {
+    match (st) {
+        .Stopped => "Stopped"
+        .Starting => "Starting"
+        .Running => "Running"
+        .Frozen => "Frozen"
+        .Crashed => "Crashed"
+    }
+}
+
+priv fn format_policy(p: droid_runtime.FirewallPolicy) -> str {
+    "camera=${p.camera} mic=${p.mic} gps=${p.gps} clipboard=${p.clipboard} contacts=${p.contacts} notifications=${p.notifications}"
+}
+
+priv fn set_policy_perm(mut p: droid_runtime.FirewallPolicy, perm: droid_runtime.Permission, allow: bool) -> droid_runtime.FirewallPolicy {
+    match (perm) {
+        .Camera => { p.camera = allow }
+        .Mic => { p.mic = allow }
+        .Gps => { p.gps = allow }
+        .Clipboard => { p.clipboard = allow }
+        .Contacts => { p.contacts = allow }
+        .Notifications => { p.notifications = allow }
+    }
+    p
+}
+
+priv fn firewall_mode(p: droid_runtime.FirewallPolicy) -> str {
+    if (p.is_unrestricted()) {
+        "unrestricted"
+    } else if (p == droid_runtime.FirewallPolicy.default_deny()) {
+        "strict"
+    } else {
+        "custom"
+    }
+}
+
+/// The starting policy named by `--firewall`; `.None` for a bad or missing value.
+priv fn startup_policy(args: [str]) -> Option<droid_runtime.FirewallPolicy> {
+    if (!has_flag(args, "--firewall")) {
+        return .Some(droid_runtime.FirewallPolicy.unrestricted())
+    }
+    let mode = find_flag(args, "--firewall") ?? ""
+    if (mode == "unrestricted") {
+        .Some(droid_runtime.FirewallPolicy.unrestricted())
+    } else if (mode == "strict") {
+        .Some(droid_runtime.FirewallPolicy.default_deny())
+    } else {
+        .None
+    }
+}
+
+priv fn find_flag(args: [str], flag: str) -> Option<str> {
+    let i: u64 = 0
+    while (i + 1 < args.len()) {
+        if (args[i] == flag) {
+            return .Some(args[i + 1].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0..args.len() {
+        if (args[i] == flag) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_help_flag(a: str) -> bool {
+    a == "--help" || a == "-h"
+}
+
+/// True when the arguments ask for usage. `type`, `clipboard` and `shell` take
+/// free text, so only their first argument (after any options) counts.
+priv fn wants_help(cmd: str, args: [str]) -> bool {
+    let first_only = cmd == "type" || cmd == "clipboard" || cmd == "shell"
+    let i: u64 = 0
+    while (i < args.len()) {
+        if (is_help_flag(args[i])) {
+            return true
+        }
+        if (first_only) {
+            let option = args[i] == "--run-dir" || (cmd == "shell" && args[i] == "--timeout")
+            if (!option || i + 1 >= args.len() || args[i + 1].starts_with("-")) {
+                return false
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn bad_value(args: [str], i: u64) -> bool {
+    i + 1 >= args.len() || args[i + 1].is_empty() || args[i + 1].starts_with("-")
+}
+
+/// The first argument a command does not understand, or a value flag missing its value.
+priv fn check_flags(args: [str], value_flags: [str], bool_flags: [str]) -> Option<str> {
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i].clone()
+        let takes_value = for j in 0..value_flags.len() {
+            if (value_flags[j] == a) { break true }
+        } else { false }
+        let is_bool = for j in 0..bool_flags.len() {
+            if (bool_flags[j] == a) { break true }
+        } else { false }
+        if (is_bool) {
+            i += 1
+        } else if (takes_value) {
+            if (bad_value(args, i)) {
+                return .Some("${a} needs a value")
+            }
+            i += 2
+        } else {
+            return .Some("unknown argument: ${a}")
+        }
+    }
+    .None
+}
+
+/// Takes `--run-dir DIR` out of `args`. The token after `clipboard set` is text.
+priv fn split_run_dir(cmd: str, args: [str]) -> (str, Vec<str>, bool) needs { std.sys.Env } {
+    let run_dir = default_run_dir()
+    let rest: Vec<str> = []
+    let ok = true
+    let i: u64 = 0
+    while (i < args.len()) {
+        let literal = cmd == "clipboard" && rest.len() == 1 && rest[0] == "set"
+        if (args[i] == "--run-dir" && !literal) {
+            if (bad_value(args, i)) {
+                ok = false
+                i += 1
+            } else {
+                run_dir = args[i + 1].clone()
+                i += 2
+            }
+        } else {
+            rest.push(args[i].clone())
+            i += 1
+        }
+    }
+    (run_dir, rest, ok)
+}
+
+/// `--firewall=MODE` as the two-token form.
+priv fn split_firewall_eq(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..args.len() {
+        if (args[i].starts_with("--firewall=")) {
+            out.push("--firewall")
+            out.push(args[i][11..args[i].len()].clone())
+        } else {
+            out.push(args[i].clone())
+        }
+    }
+    out
+}
+
+priv fn cmd_check_host(args: [str]) -> u8 needs { droid_sys.Sys, std.sys.Stdio } {
+    let json = has_flag(args, "--json")
+    let caps = droid_sys.Sys.probe_host_caps() catch {
+        _ => {
+            if (json) {
+                out_ln("{\"binderfs_ok\":false,\"cgroup_v2_ok\":false,\"userns_ok\":false,\"memfd_ok\":true}")
+            } else {
+                out_ln("binderfs: unavailable")
+                out_ln("cgroup_v2: unavailable")
+                out_ln("userns: unavailable")
+                out_ln("memfd: ok")
+            }
+            return 0
+        }
+    }
+    if (json) {
+        out_ln("{\"binderfs_ok\":${caps.binderfs_ok},\"cgroup_v2_ok\":${caps.cgroup_v2_ok},\"userns_ok\":${caps.userns_ok},\"memfd_ok\":${caps.memfd_ok},\"binder_protocol\":${caps.binder_protocol}}")
+    } else {
+        out_ln("blood-droid host check:")
+        out_ln("  binderfs:  ${caps.binderfs_ok} (protocol=${caps.binder_protocol})")
+        out_ln("  cgroup_v2: ${caps.cgroup_v2_ok}")
+        out_ln("  userns:    ${caps.userns_ok}")
+        out_ln("  memfd:     ${caps.memfd_ok}")
+    }
+    0
+}
+
+/// `script` from the cwd, else beside the executable or one level above it.
+priv fn find_script(script: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if (path_exists(script)) {
+        return script.clone()
+    }
+    let argv: Vec<str> = ["/bin/sh", "-c", "readlink -f /proc/$$PPID/exe"]
+    let found: Option<str> = try {
+        let exe = std.sys.Process.run(std.sys.argv_command(argv))?.stdout.trim()
+        let dir = std.path.parent(exe)?
+        let beside = std.path.join(dir, script)
+        if (path_exists(beside)) { .Some(beside) } else { .Some(std.path.join(std.path.parent(dir)?, script)) }
+    } catch {
+        _ => .None
+    }
+    if (found is .Some(p)) {
+        if (path_exists(p)) {
+            return p.clone()
+        }
+    }
+    script.clone()
+}
+
+priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(p)? } catch { _ => false }
+}
+
+priv fn cmd_image(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if (args.is_empty()) {
+        out_ln("usage: blood-droid image <fetch|strip|info> [args...]")
+        return 1
+    }
+    let sub = args[0].clone()
+    if (sub == "info") {
+        if (args.len() < 2) {
+            out_ln("usage: blood-droid image info <path>")
+            return 1
+        }
+        let p = args[1].clone()
+        let exists = try { std.sys.Fs.exists(p)? } catch { _ => false }
+        if (!exists) {
+            out_ln("image not found: ${p}")
+            return 1
+        }
+        let data = std.sys.Fs.read(p) catch {
+            _ => {
+                out_ln("failed to read image: ${p}")
+                return 1
+            }
+        }
+        out_ln("path=${p} bytes=${data.len()}")
+        return 0
+    }
+    if (sub == "fetch" || sub == "strip") {
+        let script = find_script(if (sub == "fetch") { "scripts/fetch-aosp.sh" } else { "scripts/strip-aosp.sh" })
+        let sargs: Vec<str> = ["bash", script]
+        for i in 1..args.len() {
+            sargs.push(args[i].clone())
+        }
+        let cmd = std.sys.argv_command(sargs)
+        let _r = std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero { output } => {
+                out_ln("image ${sub} failed")
+                if (!output.stdout.is_empty()) {
+                    out_ln(output.stdout.trim())
+                }
+                if (!output.stderr.is_empty()) {
+                    out_ln(output.stderr.trim())
+                }
+                return 1
+            }
+            std.sys.IoError { .. } => {
+                out_ln("image ${sub} failed: could not run bash")
+                return 1
+            }
+        }
+        out_ln("image ${sub} ok")
+        return 0
+    }
+    out_ln("unknown image subcommand: ${sub}")
+    1
+}
+
+priv const MAX_NOTICES: u64 = 64
+priv const KEY_LEFTSHIFT: u32 = 42
+priv const MAX_LIST_PAYLOAD_BYTES: u64 = 30000
+priv const MAX_CLIPBOARD_BYTES: u64 = 4096
+priv const IDLE_WAIT_MS: i32 = 50
+priv const PENDING_TX_WAIT_MS: i32 = 5
+priv const HEALTH_EVERY_MS: u64 = 2000
+// The bridge starts before Android's services do, so a failed apply is retried.
+priv const POLICY_RETRY_MS: u64 = 3000
+priv const POLICY_MAX_RETRIES: u64 = 100
+priv const INSTALL_WAIT_MS: u64 = 60000
+priv const CAPTURE_WAIT_MS: u64 = 15000
+priv const LOGCAT_WAIT_MS: u64 = 15000
+priv const INPUT_WAIT_MS: u64 = 5000
+priv const DATA_WAIT_MS: u64 = 15000
+priv const UNINSTALL_WAIT_MS: u64 = 30000
+priv const SHELL_GRACE_MS: u64 = 2000
+priv const READY_POLL_MS: u64 = 200
+
+/// What the daemon last heard from the guest.
+priv struct Inbox {
+    pub last_install: Option<droid_driver.CtrlResponse>
+    pub last_logcat: Option<str>
+    pub last_capture: Option<(u64, bool, str)>
+    pub last_cmd: Option<(u64, bool, str, str)>
+    /// The request being waited on; replies to any other are stale and dropped.
+    pub await_id: u64
+    pub next_id: u64
+    /// The bridge connection the guest state below belongs to.
+    pub guest_gen: u64
+    pub composer_restarts: u32
+    pub apps: Vec<droid_runtime.AndroidApp>
+    pub notices: Vec<droid_runtime.BridgeNotice>
+    pub policy_status: str
+    pub clipboard: str
+}
+
+priv fn Inbox.new() -> Inbox {
+    Inbox {
+        last_install: .None
+        last_logcat: .None
+        last_capture: .None
+        last_cmd: .None
+        await_id: 0
+        next_id: 0
+        guest_gen: 0
+        composer_restarts: 0
+        apps: []
+        notices: []
+        policy_status: "unsent"
+        clipboard: ""
+    }
+}
+
+/// Forgets everything a previous guest said (crash or bridge reconnect).
+priv fn Inbox.reset_guest(mut s: Inbox) {
+    s.last_install = .None
+    s.last_logcat = .None
+    s.last_capture = .None
+    s.last_cmd = .None
+    s.composer_restarts = 0
+    s.apps = []
+    s.notices = []
+    s.clipboard = ""
+}
+
+/// Drops the previous guest's state before the first message of a new connection.
+priv fn Inbox.observe(mut s: Inbox, gen: u64) {
+    if (gen != s.guest_gen) {
+        s.guest_gen = gen
+        s.reset_guest()
+    }
+}
+
+priv fn Inbox.begin(mut s: Inbox) -> u64 {
+    s.next_id += 1
+    s.await_id = s.next_id
+    s.last_install = .None
+    s.last_logcat = .None
+    s.last_capture = .None
+    s.last_cmd = .None
+    s.next_id
+}
+
+priv fn handle_bridge_msgs(
+    msgs: Vec<droid_runtime.BridgeMsg>,
+    policy: droid_runtime.FirewallPolicy,
+    mut inbox: Inbox
+) {
+    for i in 0..msgs.len() {
+        match (msgs[i]) {
+            .InstallReply { req_id, ok, package_id, error } => {
+                if (req_id == inbox.await_id) {
+                    inbox.last_install = .Some(droid_driver.CtrlResponse {
+                        ok: ok
+                        payload: package_id.clone()
+                        error: error.clone()
+                    })
+                }
+            }
+            .LogcatReply { req_id, text } => {
+                if (req_id == inbox.await_id) {
+                    inbox.last_logcat = .Some(text.clone())
+                }
+            }
+            .CmdReply { req_id, ok, output, error } => {
+                if (req_id == inbox.await_id) {
+                    inbox.last_cmd = .Some((req_id, ok, output.clone(), error.clone()))
+                }
+            }
+            .ComposerRestart { count, .. } => {
+                inbox.composer_restarts = count
+            }
+            .CaptureReply { req_id, ok, error } => {
+                if (req_id == inbox.await_id) {
+                    inbox.last_capture = .Some((req_id, ok, error.clone()))
+                }
+            }
+            .AppList(apps) => {
+                inbox.apps = apps.clone()
+            }
+            .Notice(n) => {
+                if (inbox.notices.len() >= MAX_NOTICES) {
+                    inbox.notices = inbox.notices.slice(1, inbox.notices.len())
+                }
+                inbox.notices.push(droid_runtime.BridgeNotice {
+                    package_id: n.package_id.clone()
+                    title: n.title.clone()
+                    body: n.body.clone()
+                })
+            }
+            .PolicyApplied { ok, error } => {
+                inbox.policy_status = if (ok) { "applied" } else { "failed:${error}" }
+            }
+            .ClipboardSync { text, .. } => {
+                if (policy.clipboard) {
+                    inbox.clipboard = text.clone()
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn send_policy(mut br: droid_runtime.BridgeServer, p: droid_runtime.FirewallPolicy, mut inbox: Inbox) needs { droid_sys.Sys } {
+    if (!br.is_connected()) {
+        inbox.policy_status = "unsent"
+        return
+    }
+    let msg = droid_runtime.BridgeMsg.PolicySync {
+        camera: p.camera
+        mic: p.mic
+        gps: p.gps
+        clipboard: p.clipboard
+        contacts: p.contacts
+        notifications: p.notifications
+    }
+    let sent = try { br.send(msg)?; true } catch { _ => false }
+    inbox.policy_status = if (sent) { "pending" } else { "unsent" }
+}
+
+/// Sleeps until one of `fds` is readable or `ms` passes.
+priv fn idle_wait(fds: [i32], ms: i32) needs { droid_sys.Sys } {
+    let ok = try {
+        let _ready = droid_sys.Sys.poll_any(fds, ms)?
+        true
+    } catch { _ => false }
+    if (!ok) {
+        droid_sys.Sys.sleep_ms(5)
+    }
+}
+
+/// Unsent Wayland bytes wake no fd, so wait only briefly while there are any; not
+/// zero, or a client that stops reading would spin the loop.
+priv fn wait_ms(wl: droid_wayland.WaylandServer) -> i32 {
+    if (wl.has_pending_tx()) { PENDING_TX_WAIT_MS } else { IDLE_WAIT_MS }
+}
+
+/// One turn of a nested wait for a bridge reply; control requests stay queued.
+/// Only entered while the container is `Running`, so it keeps the keepalive going.
+priv fn pump_guest(
+    mut wl: droid_wayland.WaylandServer,
+    mut br: droid_runtime.BridgeServer,
+    policy: droid_runtime.FirewallPolicy,
+    mut inbox: Inbox
+) needs { droid_sys.Sys, std.sys.Stdio } {
+    wl.tick_keepalive(droid_sys.Sys.now_ms())
+    let handled = wl.poll_once(0) catch { _ => 0 }
+    let msgs = br.poll_messages(policy) catch { _ => [] }
+    let quiet = handled == 0 && msgs.is_empty()
+    inbox.observe(br.generation())
+    handle_bridge_msgs(msgs, policy, mut inbox)
+    if (quiet && br.is_connected()) {
+        let fds: Vec<i32> = []
+        wl.collect_poll_fds(mut fds)
+        br.collect_poll_fds(mut fds)
+        idle_wait(fds.view_of(), wait_ms(wl))
+    }
+}
+
+/// Sends the request `msg` (built with `req_id`) and waits for its `CmdReply`.
+/// A reconnect ends the wait: the new guest never saw the request.
+priv fn guest_call(
+    mut wl: droid_wayland.WaylandServer,
+    mut br: droid_runtime.BridgeServer,
+    policy: droid_runtime.FirewallPolicy,
+    mut inbox: Inbox,
+    msg: droid_runtime.BridgeMsg,
+    wait_ms: u64
+) -> droid_driver.CtrlResponse needs { droid_sys.Sys, std.sys.Stdio } {
+    let gen = br.generation()
+    let sent = try { br.send(msg)?; true } catch { _ => false }
+    if (!sent) {
+        return failed("bridge send failed")
+    }
+    let deadline = droid_sys.Sys.now_ms() + wait_ms
+    while (inbox.last_cmd.is_none() && br.is_connected() && br.generation() == gen && droid_sys.Sys.now_ms() < deadline) {
+        pump_guest(mut wl, mut br, policy, mut inbox)
+    }
+    if (inbox.last_cmd is .Some((_, ok, output, error))) {
+        let why = if (!ok && error.is_empty()) { "guest command failed" } else { error.clone() }
+        droid_driver.CtrlResponse { ok: ok, payload: output.clone(), error: why }
+    } else if (!br.is_connected() || br.generation() != gen) {
+        failed("bridge disconnected")
+    } else {
+        failed("guest reply timeout")
+    }
+}
+
+priv fn failed(why: str) -> droid_driver.CtrlResponse {
+    droid_driver.CtrlResponse { ok: false, payload: "", error: why.clone() }
+}
+
+priv fn done(payload: str) -> droid_driver.CtrlResponse {
+    droid_driver.CtrlResponse { ok: true, payload: payload.clone(), error: "" }
+}
+
+/// `success` replaces the guest's output when it accepted the command.
+priv fn relabel(r: droid_driver.CtrlResponse, success: str) -> droid_driver.CtrlResponse {
+    if (r.ok) { done(success) } else { r.clone() }
+}
+
+/// Why a command for the guest cannot be delivered now, if it cannot.
+priv fn not_running(st: droid_runtime.ContainerState) -> Option<droid_driver.CtrlResponse> {
+    if (st == .Running) {
+        .None
+    } else {
+        .Some(failed("rejected: container state is ${state_name(st)}"))
+    }
+}
+
+priv fn unavailable(st: droid_runtime.ContainerState, connected: bool) -> Option<droid_driver.CtrlResponse> {
+    if (not_running(st) is .Some(r)) {
+        .Some(r.clone())
+    } else if (!connected) {
+        .Some(failed("bridge not connected"))
+    } else {
+        .None
+    }
+}
+
+priv fn json_string(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: true, escape_non_ascii: false })
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+/// Wayland event time: monotonic, wrapped well below `u32::MAX`.
+priv fn event_time() -> u32 needs { droid_sys.Sys } {
+    (droid_sys.Sys.now_ms() % 4000000000).to_u32()
+}
+
+/// One line per item, newest first when `items` is, within the control line cap.
+priv fn list_payload(items: [str]) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        let line = items[i].replace("\n", " ").replace("\r", " ")
+        if (out.len() + line.len() + 1 > MAX_LIST_PAYLOAD_BYTES) {
+            break
+        }
+        if (!out.is_empty()) {
+            out.push("\n")
+        }
+        out.push(line)
+    }
+    out
+}
+
+priv fn wayland_screenshot(mut wl: droid_wayland.WaylandServer, path: str) -> droid_driver.CtrlResponse needs { std.sys.Fs } {
+    try {
+        let shot = wl.capture_primary_png(path)?
+        if (shot.captured) {
+            droid_driver.CtrlResponse {
+                ok: true
+                payload: "source=wayland width=${shot.width} height=${shot.height} blank=${shot.blank} path=${path}"
+                error: ""
+            }
+        } else {
+            droid_driver.CtrlResponse { ok: false, payload: "", error: "no committed frame yet" }
+        }
+    } catch {
+        _ => droid_driver.CtrlResponse { ok: false, payload: "", error: "png write failed" }
+    }
+}
+
+priv fn has_png_magic(bytes: [u8]) -> bool {
+    if (bytes.len() < 8) {
+        return false
+    }
+    bytes[0] == 137 && bytes[1] == 80 && bytes[2] == 78 && bytes[3] == 71 &&
+    bytes[4] == 13 && bytes[5] == 10 && bytes[6] == 26 && bytes[7] == 10
+}
+
+priv fn cmd_up(run_dir: str, raw: [str]) -> u8 needs { droid_sys.Sys, std.sys.Fs, std.sys.Stdio } {
+    let split = split_firewall_eq(raw)
+    let args = split.view_of()
+    let value_flags: Vec<str> = ["--width", "--height", "--image", "--cgroup", "--container-id", "--firewall"]
+    let bool_flags: Vec<str> = ["--demo"]
+    if (check_flags(args, value_flags.view_of(), bool_flags.view_of()) is .Some(why)) {
+        out_ln("error: ${why} (see blood-droid up --help)")
+        return 1
+    }
+    let demo = has_flag(args, "--demo")
+    let .Some(w) = u32_flag(args, "--width", 360) else {
+        out_ln("error: --width takes a number")
+        return 1
+    }
+    let .Some(h) = u32_flag(args, "--height", 640) else {
+        out_ln("error: --height takes a number")
+        return 1
+    }
+    if (w < 64 || w > 4096 || h < 64 || h > 4096) {
+        out_ln("error: display dimensions must be in 64..=4096, got ${w}x${h}")
+        return 1
+    }
+    let image_path = find_flag(args, "--image") ?? ""
+    let cgroup_path = find_flag(args, "--cgroup") ?? ""
+    let container_id = find_flag(args, "--container-id") ?? ""
+    if (!demo && image_path.is_empty() && container_id.is_empty()) {
+        out_ln("error: up needs one of --demo, --image or --container-id")
+        return 1
+    }
+    if (demo && (!image_path.is_empty() || !container_id.is_empty())) {
+        out_ln("error: --demo cannot be combined with --image or --container-id")
+        return 1
+    }
+    if (!cgroup_path.is_empty() && image_path.is_empty()) {
+        out_ln("error: --cgroup requires --image")
+        return 1
+    }
+    let .Some(policy) = startup_policy(args) else {
+        out_ln("error: --firewall takes one value: unrestricted or strict")
+        return 1
+    }
+
+    let _mk = try { std.sys.Fs.make_dir_all(run_dir)?; true } catch { _ => false }
+
+    let wl_path = "${run_dir}/wayland-0"
+    let br_path = "${run_dir}/bridge.sock"
+    let ctrl_path = "${run_dir}/ctrl.sock"
+
+    let wl = droid_wayland.WaylandServer.bind(wl_path) catch {
+        _ => {
+            out_ln("blood-droid up: failed to bind ${wl_path}")
+            return 1
+        }
+    }
+    wl.width = w
+    wl.height = h
+    wl.set_clipboard_allowed(policy.clipboard)
+
+    let br = droid_runtime.BridgeServer.bind(br_path) catch {
+        _ => {
+            out_ln("blood-droid up: failed to bind ${br_path}")
+            droid_wayland.WaylandServer.close(move wl)
+            return 1
+        }
+    }
+
+    let ctrl = droid_driver.ControlServer.bind(ctrl_path) catch {
+        _ => {
+            out_ln("blood-droid up: failed to bind ${ctrl_path}")
+            br.close()
+            droid_wayland.WaylandServer.close(move wl)
+            return 1
+        }
+    }
+
+    let cfg = droid_runtime.DroidConfig.default()
+    cfg.runtime_dir = run_dir.clone()
+    if (!image_path.is_empty()) {
+        cfg.rootfs = image_path.clone()
+    }
+    if (!cgroup_path.is_empty()) {
+        cfg.cgroup_path = cgroup_path
+    }
+    cfg.container_id = container_id.clone()
+    let sup = droid_runtime.Supervisor.with_config(cfg, policy)
+    if (demo) {
+        sup.state = .Running
+    } else {
+        let _st = sup.start() catch {
+            _ => {
+                out_ln("blood-droid up: Supervisor.start failed (try --demo for unprivileged mode)")
+                droid_driver.ControlServer.close(move ctrl)
+                br.close()
+                droid_wayland.WaylandServer.close(move wl)
+                return 1
+            }
+        }
+    }
+
+    let inbox = Inbox.new()
+    let running = true
+    let bridge_gen: u64 = 0
+    let policy_sent_ms: u64 = 0
+    let policy_retries: u64 = 0
+    let health_ms = droid_sys.Sys.now_ms()
+
+    while (running) {
+        let wl_handled = wl.poll_once(0) catch { _ => 0 }
+
+        let br_msgs = br.poll_messages(sup.policy) catch { _ => [] }
+        let br_quiet = br_msgs.is_empty()
+        if (br.is_connected() && br.generation() != bridge_gen) {
+            bridge_gen = br.generation()
+            policy_retries = 0
+            send_policy(mut br, sup.policy, mut inbox)
+            policy_sent_ms = droid_sys.Sys.now_ms()
+        } else if (!br.is_connected()) {
+            inbox.policy_status = "unsent"
+        }
+        inbox.observe(br.generation())
+        handle_bridge_msgs(br_msgs, sup.policy, mut inbox)
+
+        let now = droid_sys.Sys.now_ms()
+        if (sup.state == .Running && br.is_connected() && inbox.policy_status.starts_with("failed") &&
+            policy_retries < POLICY_MAX_RETRIES && now - policy_sent_ms >= POLICY_RETRY_MS) {
+            policy_retries += 1
+            send_policy(mut br, sup.policy, mut inbox)
+            policy_sent_ms = now
+        }
+        if (now - health_ms >= HEALTH_EVERY_MS) {
+            health_ms = now
+            let before = sup.state
+            let after = sup.poll_health()
+            if (after == .Crashed && before != .Crashed) {
+                inbox.reset_guest()
+                // A fresh server drops the dead guest's surfaces and clients.
+                let rebound = try {
+                    let fresh = droid_wayland.WaylandServer.bind(wl_path)?
+                    fresh.width = w
+                    fresh.height = h
+                    fresh.set_clipboard_allowed(sup.policy.clipboard)
+                    let old = std.mem.replace(mut wl, move fresh)
+                    droid_wayland.WaylandServer.close(move old)
+                    true
+                } catch { _ => false }
+                if (!rebound) {
+                    out_ln("blood-droid up: failed to rebind ${wl_path} after crash")
+                    running = false
+                }
+            }
+        }
+
+        // After the health check: a frozen, stopped or dead guest is never pinged.
+        if (sup.state == .Running) {
+            wl.tick_keepalive(now)
+        }
+
+        let req_opt = ctrl.poll_request() catch { _ => .None }
+        if (req_opt is .Some(req)) {
+            let resp = match (req) {
+                .Status => {
+                    let ccount = wl.client_count()
+                    let bconn = br.is_connected()
+                    let st = state_name(sup.state)
+                    done("state=${st} width=${w} height=${h} clients=${ccount} frames=${wl.commit_count()} surfaces=${wl.surface_count()} bridge=${bconn} firewall=${firewall_mode(sup.policy)} policy=${inbox.policy_status} restarts=${inbox.composer_restarts}")
+                }
+                .StatusJson => {
+                    let st = json_string(state_name(sup.state))
+                    let mode = json_string(firewall_mode(sup.policy))
+                    let policy_text = json_string(inbox.policy_status)
+                    done("{\"state\":${st},\"width\":${w},\"height\":${h},\"clients\":${wl.client_count()},\"frames\":${wl.commit_count()},\"surfaces\":${wl.surface_count()},\"bridge\":${br.is_connected()},\"firewall\":${mode},\"policy\":${policy_text},\"restarts\":${inbox.composer_restarts}}")
+                }
+                .Freeze => {
+                    if (demo) {
+                        if (sup.state == .Running) {
+                            sup.state = .Frozen
+                            sup.freeze_count += 1
+                        }
+                        droid_driver.CtrlResponse { ok: true, payload: "state=Frozen", error: "" }
+                    } else {
+                        let _f = sup.freeze() catch {
+                            _ => {
+                                let err_r = droid_driver.CtrlResponse { ok: false, payload: "", error: "freeze failed" }
+                                let _rp = try { ctrl.reply(err_r)?; true } catch { _ => false }
+                                continue
+                            }
+                        }
+                        droid_driver.CtrlResponse { ok: true, payload: "state=Frozen", error: "" }
+                    }
+                }
+                .Thaw => {
+                    if (demo) {
+                        if (sup.state == .Frozen) {
+                            sup.state = .Running
+                            sup.thaw_count += 1
+                        }
+                        droid_driver.CtrlResponse { ok: true, payload: "state=Running", error: "" }
+                    } else {
+                        let _t = sup.thaw() catch {
+                            _ => {
+                                let err_r = droid_driver.CtrlResponse { ok: false, payload: "", error: "thaw failed" }
+                                let _rp = try { ctrl.reply(err_r)?; true } catch { _ => false }
+                                continue
+                            }
+                        }
+                        droid_driver.CtrlResponse { ok: true, payload: "state=Running", error: "" }
+                    }
+                }
+                .Down => {
+                    let stopped = if (demo) {
+                        sup.state = .Stopped
+                        true
+                    } else {
+                        try { let _s = sup.stop()?; true } catch { _ => false }
+                    }
+                    if (stopped) {
+                        running = false
+                        droid_driver.CtrlResponse { ok: true, payload: "state=Stopped", error: "" }
+                    } else {
+                        droid_driver.CtrlResponse { ok: false, payload: "", error: "stop failed" }
+                    }
+                }
+                .Install { path, replace } => {
+                    if (unavailable(sup.state, br.is_connected()) is .Some(r)) {
+                        r.clone()
+                    } else {
+                        let id = inbox.begin()
+                        let gen = br.generation()
+                        let sent = try {
+                            br.send(.InstallApk { req_id: id, path: path, replace: replace })?
+                            true
+                        } catch { _ => false }
+                        if (!sent) {
+                            failed("bridge send failed")
+                        } else {
+                            let deadline = droid_sys.Sys.now_ms() + INSTALL_WAIT_MS
+                            while (inbox.last_install.is_none() && br.is_connected() && br.generation() == gen && droid_sys.Sys.now_ms() < deadline) {
+                                pump_guest(mut wl, mut br, sup.policy, mut inbox)
+                            }
+                            if (inbox.last_install is .Some(r)) {
+                                r.clone()
+                            } else {
+                                failed("install timeout")
+                            }
+                        }
+                    }
+                }
+                .Launch { package_id, activity, uri } => {
+                    if (unavailable(sup.state, br.is_connected()) is .Some(r)) {
+                        r.clone()
+                    } else {
+                        let id = inbox.begin()
+                        let msg = droid_runtime.BridgeMsg.LaunchIntent { req_id: id, package_id: package_id.clone(), activity: activity, uri: uri }
+                        relabel(guest_call(mut wl, mut br, sup.policy, mut inbox, msg, INPUT_WAIT_MS), package_id)
+                    }
+                }
+                .ForceStop { package_id } => {
+                    if (unavailable(sup.state, br.is_connected()) is .Some(r)) {
+                        r.clone()
+                    } else {
+                        let id = inbox.begin()
+                        let msg = droid_runtime.BridgeMsg.ForceStop { req_id: id, package_id: package_id.clone() }
+                        relabel(guest_call(mut wl, mut br, sup.policy, mut inbox, msg, INPUT_WAIT_MS), package_id)
+                    }
+                }
+                .Uninstall { package_id } => {
+                    if (unavailable(sup.state, br.is_connected()) is .Some(r)) {
+                        r.clone()
+                    } else {
+                        let id = inbox.begin()
+                        let msg = droid_runtime.BridgeMsg.UninstallPkg { req_id: id, package_id: package_id.clone() }
+                        relabel(guest_call(mut wl, mut br, sup.policy, mut inbox, msg, UNINSTALL_WAIT_MS), package_id)
+                    }
+                }
+                .ClearData { package_id } => {
+                    if (unavailable(sup.state, br.is_connected()) is .Some(r)) {
+                        r.clone()
+                    } else {
+                        let id = inbox.begin()
+                        let msg = droid_runtime.BridgeMsg.ClearData { req_id: id, package_id: package_id.clone() }
+                        relabel(guest_call(mut wl, mut br, sup.policy, mut inbox, msg, DATA_WAIT_MS), package_id)
+                    }
+                }
+                .Shell { command, timeout_ms } => {
+                    if (unavailable(sup.state, br.is_connected()) is .Some(r)) {
+                        r.clone()
+                    } else {
+                        let id = inbox.begin()
+                        let msg = droid_runtime.BridgeMsg.ShellExec { req_id: id, command: command, timeout_ms: timeout_ms }
+                        guest_call(mut wl, mut br, sup.policy, mut inbox, msg, timeout_ms.to_u64() + SHELL_GRACE_MS)
+                    }
+                }
+                .UiDump => {
+                    if (unavailable(sup.state, br.is_connected()) is .Some(r)) {
+                        r.clone()
+                    } else {
+                        let id = inbox.begin()
+                        guest_call(mut wl, mut br, sup.policy, mut inbox, droid_runtime.BridgeMsg.UiDump { req_id: id }, DATA_WAIT_MS)
+                    }
+                }
+                .Screenshot { path } => {
+                    if (wl.has_real_surface()) {
+                        wayland_screenshot(mut wl, path)
+                    } else if (br.is_connected()) {
+                        if (sup.state != .Running) {
+                            droid_driver.CtrlResponse { ok: false, payload: "", error: "rejected: container state is ${state_name(sup.state)}" }
+                        } else {
+                            let my_req_id = inbox.begin()
+                            let cap_name = "capture-${my_req_id}.png"
+                            let guest_cap = "/run/blood-droid/${cap_name}"
+                            let host_cap = "${run_dir}/${cap_name}"
+                            let _u0 = try { droid_sys.Sys.unlink_file(host_cap)?; true } catch { _ => false }
+                            let sent = try {
+                                br.send(.CaptureReq { req_id: my_req_id, path: guest_cap })?
+                                true
+                            } catch { _ => false }
+                            if (!sent) {
+                                let _u1 = try { droid_sys.Sys.unlink_file(host_cap)?; true } catch { _ => false }
+                                droid_driver.CtrlResponse { ok: false, payload: "", error: "bridge send failed" }
+                            } else {
+                                let deadline = droid_sys.Sys.now_ms() + CAPTURE_WAIT_MS
+                                while (br.is_connected() && droid_sys.Sys.now_ms() < deadline) {
+                                    pump_guest(mut wl, mut br, sup.policy, mut inbox)
+                                    if (inbox.last_capture.is_some()) {
+                                        break
+                                    }
+                                }
+                                let cap_resp = if (inbox.last_capture is .Some((_, ok, err))) {
+                                    if (ok) {
+                                        let cap_bytes = droid_sys.Sys.read_regular_file(host_cap, 33554432) catch { _ => [] }
+                                        if (cap_bytes.len() < 8 || !has_png_magic(cap_bytes.view_of())) {
+                                            droid_driver.CtrlResponse { ok: false, payload: "", error: "invalid capture png" }
+                                        } else {
+                                            let wrote = try {
+                                                std.sys.Fs.write(path, cap_bytes)?
+                                                true
+                                            } catch { _ => false }
+                                            if (wrote) {
+                                                droid_driver.CtrlResponse {
+                                                    ok: true
+                                                    payload: "source=android-screencap bytes=${cap_bytes.len()} path=${path}"
+                                                    error: ""
+                                                }
+                                            } else {
+                                                droid_driver.CtrlResponse { ok: false, payload: "", error: "failed to write output png" }
+                                            }
+                                        }
+                                    } else {
+                                        droid_driver.CtrlResponse { ok: false, payload: "", error: err.clone() }
+                                    }
+                                } else {
+                                    droid_driver.CtrlResponse { ok: false, payload: "", error: "capture timeout" }
+                                }
+                                let _u2 = try { droid_sys.Sys.unlink_file(host_cap)?; true } catch { _ => false }
+                                cap_resp
+                            }
+                        }
+                    } else {
+                        wayland_screenshot(mut wl, path)
+                    }
+                }
+                .Tap { x, y } => {
+                    if (not_running(sup.state) is .Some(r)) {
+                        r.clone()
+                    } else {
+                        let t = event_time()
+                        wl.broadcast_touch(.Down, x, y, t)
+                        wl.broadcast_touch(.Up, x, y, t + 10)
+                        let label = "tap (${x}, ${y})"
+                        if (br.is_connected()) {
+                            let id = inbox.begin()
+                            let msg = droid_runtime.BridgeMsg.InputEvent { req_id: id, kind: "tap", x1: x, y1: y, x2: 0, y2: 0, text: "", keycode: 0, duration_ms: 0 }
+                            relabel(guest_call(mut wl, mut br, sup.policy, mut inbox, msg, INPUT_WAIT_MS), label)
+                        } else {
+                            done(label)
+                        }
+                    }
+                }
+                .Swipe { x1, y1, x2, y2, steps } => {
+                    if (not_running(sup.state) is .Some(r)) {
+                        r.clone()
+                    } else {
+                        let n = droid_driver.clamp_swipe_steps(steps.to_u64())
+                        let t = event_time()
+                        wl.broadcast_touch(.Down, x1, y1, t)
+                        for s in 1..n {
+                            let sx = (x1.to_i64() + (x2.to_i64() - x1.to_i64()) * s.to_i64() / n.to_i64()).to_i32()
+                            let sy = (y1.to_i64() + (y2.to_i64() - y1.to_i64()) * s.to_i64() / n.to_i64()).to_i32()
+                            wl.broadcast_touch(.Motion, sx, sy, t + s * 10)
+                        }
+                        wl.broadcast_touch(.Up, x2, y2, t + n * 10)
+                        let label = "swipe (${x1},${y1})->(${x2},${y2})"
+                        if (br.is_connected()) {
+                            let id = inbox.begin()
+                            let duration = std.num.clamp(n.to_u64() * 30, 50, 5000)
+                            let msg = droid_runtime.BridgeMsg.InputEvent { req_id: id, kind: "swipe", x1: x1, y1: y1, x2: x2, y2: y2, text: "", keycode: 0, duration_ms: duration.to_u32() }
+                            relabel(guest_call(mut wl, mut br, sup.policy, mut inbox, msg, INPUT_WAIT_MS + duration), label)
+                        } else {
+                            done(label)
+                        }
+                    }
+                }
+                .TypeText { text } => {
+                    if (not_running(sup.state) is .Some(r)) {
+                        r.clone()
+                    } else {
+                        let codes = droid_driver.Keymap.encode_text(text)
+                        let t = event_time()
+                        for i in 0..codes.len() {
+                            let (code, shift) = codes[i]
+                            let at = t + i.to_u32() * 4
+                            if (shift) {
+                                wl.broadcast_key(KEY_LEFTSHIFT, true, at)
+                            }
+                            wl.broadcast_key(code, true, at + 1)
+                            wl.broadcast_key(code, false, at + 2)
+                            if (shift) {
+                                wl.broadcast_key(KEY_LEFTSHIFT, false, at + 3)
+                            }
+                        }
+                        let label = "typed ${codes.len()} keys"
+                        if (br.is_connected()) {
+                            let id = inbox.begin()
+                            let msg = droid_runtime.BridgeMsg.InputEvent { req_id: id, kind: "text", x1: 0, y1: 0, x2: 0, y2: 0, text: text.clone(), keycode: 0, duration_ms: 0 }
+                            relabel(guest_call(mut wl, mut br, sup.policy, mut inbox, msg, INPUT_WAIT_MS), label)
+                        } else {
+                            done(label)
+                        }
+                    }
+                }
+                .Key { keycode } => {
+                    if (not_running(sup.state) is .Some(r)) {
+                        r.clone()
+                    } else {
+                        let t = event_time()
+                        wl.broadcast_key(keycode, true, t)
+                        wl.broadcast_key(keycode, false, t + 5)
+                        let android = droid_driver.Keymap.evdev_to_android_keycode(keycode)
+                        let label = "key ${keycode}"
+                        if (br.is_connected() && android != 0) {
+                            let id = inbox.begin()
+                            let msg = droid_runtime.BridgeMsg.InputEvent { req_id: id, kind: "key", x1: 0, y1: 0, x2: 0, y2: 0, text: "", keycode: android, duration_ms: 0 }
+                            relabel(guest_call(mut wl, mut br, sup.policy, mut inbox, msg, INPUT_WAIT_MS), label)
+                        } else {
+                            done(label)
+                        }
+                    }
+                }
+                .FirewallGet => {
+                    droid_driver.CtrlResponse { ok: true, payload: format_policy(sup.policy), error: "" }
+                }
+                .FirewallSet { perm, allow } => {
+                    sup.policy = set_policy_perm(mut sup.policy, perm, allow)
+                    wl.set_clipboard_allowed(sup.policy.clipboard)
+                    if (!sup.policy.clipboard) {
+                        inbox.clipboard = ""
+                    }
+                    policy_retries = 0
+                    send_policy(mut br, sup.policy, mut inbox)
+                    policy_sent_ms = droid_sys.Sys.now_ms()
+                    droid_driver.CtrlResponse { ok: true, payload: format_policy(sup.policy), error: "" }
+                }
+                .Apps { refresh } => {
+                    let refused: Option<droid_driver.CtrlResponse> = if (!refresh) {
+                        .None
+                    } else if (unavailable(sup.state, br.is_connected()) is .Some(r)) {
+                        .Some(r.clone())
+                    } else {
+                        let id = inbox.begin()
+                        let r = guest_call(mut wl, mut br, sup.policy, mut inbox, droid_runtime.BridgeMsg.AppsReq { req_id: id }, INPUT_WAIT_MS)
+                        if (r.ok) { .None } else { .Some(r) }
+                    }
+                    if (refused is .Some(r)) {
+                        r.clone()
+                    } else {
+                        let lines: Vec<str> = []
+                        for i in 0..inbox.apps.len() {
+                            let a = inbox.apps[i]
+                            lines.push("${a.package_id}\t${a.label}\t${a.activity}")
+                        }
+                        done(list_payload(lines.view_of()))
+                    }
+                }
+                .Notices => {
+                    let lines: Vec<str> = []
+                    let i = inbox.notices.len()
+                    while (i > 0) {
+                        i -= 1
+                        let n = inbox.notices[i]
+                        lines.push("${n.package_id}\t${n.title}\t${n.body}")
+                    }
+                    droid_driver.CtrlResponse { ok: true, payload: list_payload(lines.view_of()), error: "" }
+                }
+                .ClipboardGet => {
+                    if (!sup.policy.clipboard) {
+                        droid_driver.CtrlResponse { ok: false, payload: "", error: "clipboard denied by policy" }
+                    } else {
+                        droid_driver.CtrlResponse { ok: true, payload: inbox.clipboard.clone(), error: "" }
+                    }
+                }
+                .ClipboardSet { text } => {
+                    if (!sup.policy.clipboard) {
+                        droid_driver.CtrlResponse { ok: false, payload: "", error: "clipboard denied by policy" }
+                    } else if (sup.state != .Running) {
+                        droid_driver.CtrlResponse { ok: false, payload: "", error: "rejected: container state is ${state_name(sup.state)}" }
+                    } else if (text.len() > MAX_CLIPBOARD_BYTES) {
+                        droid_driver.CtrlResponse { ok: false, payload: "", error: "clipboard text too large" }
+                    } else {
+                        let label = "clipboard set ${text.len()} bytes"
+                        let r = if (br.is_connected()) {
+                            let id = inbox.begin()
+                            let msg = droid_runtime.BridgeMsg.ClipboardSync { text: text.clone(), req_id: id }
+                            relabel(guest_call(mut wl, mut br, sup.policy, mut inbox, msg, INPUT_WAIT_MS), label)
+                        } else {
+                            done(label)
+                        }
+                        if (r.ok) {
+                            inbox.clipboard = text.clone()
+                        }
+                        r
+                    }
+                }
+                .Logcat { lines, tag, pid } => {
+                    if (unavailable(sup.state, br.is_connected()) is .Some(r)) {
+                        r.clone()
+                    } else {
+                        let id = inbox.begin()
+                        let gen = br.generation()
+                        let sent = try {
+                            br.send(.LogcatReq { req_id: id, lines: lines, tag: tag, pid: pid })?
+                            true
+                        } catch { _ => false }
+                        if (!sent) {
+                            droid_driver.CtrlResponse { ok: false, payload: "", error: "bridge send failed" }
+                        } else {
+                            let deadline = droid_sys.Sys.now_ms() + LOGCAT_WAIT_MS
+                            while (inbox.last_logcat.is_none() && br.is_connected() && br.generation() == gen && droid_sys.Sys.now_ms() < deadline) {
+                                pump_guest(mut wl, mut br, sup.policy, mut inbox)
+                            }
+                            if (inbox.last_logcat is .Some(txt)) {
+                                droid_driver.CtrlResponse { ok: true, payload: txt.clone(), error: "" }
+                            } else {
+                                droid_driver.CtrlResponse { ok: false, payload: "", error: "logcat timeout" }
+                            }
+                        }
+                    }
+                }
+            }
+            let _rp = try { ctrl.reply(resp)?; true } catch { _ => false }
+        } else if (wl_handled == 0 && br_quiet) {
+            let fds: Vec<i32> = []
+            wl.collect_poll_fds(mut fds)
+            br.collect_poll_fds(mut fds)
+            ctrl.collect_poll_fds(mut fds)
+            idle_wait(fds.view_of(), wait_ms(wl))
+        }
+    }
+
+    droid_driver.ControlServer.close(move ctrl)
+    br.close()
+    droid_wayland.WaylandServer.close(move wl)
+    0
+}
+
+priv fn run_ctrl(run_dir: str, req: droid_driver.CtrlRequest) -> u8 needs { droid_sys.Sys, std.sys.Stdio } {
+    let sock = "${run_dir}/ctrl.sock"
+    let resp = droid_driver.ControlClient.call(sock, req) catch {
+        _ => {
+            out_ln("error: failed to connect to ${sock}")
+            return 1
+        }
+    }
+    if (!resp.payload.is_empty()) {
+        out_ln(resp.payload)
+    }
+    if (resp.ok) {
+        0
+    } else {
+        out_ln("error: ${resp.error}")
+        1
+    }
+}
+
+priv fn cmd_ui_dump(run_dir: str, path: str) -> u8 needs { droid_sys.Sys, std.sys.Fs, std.sys.Stdio } {
+    let resp = droid_driver.ControlClient.call("${run_dir}/ctrl.sock", .UiDump) catch {
+        _ => {
+            out_ln("error: failed to connect to ${run_dir}/ctrl.sock")
+            return 1
+        }
+    }
+    if (!resp.ok) {
+        out_ln("error: ${resp.error}")
+        return 1
+    }
+    let wrote = try { std.sys.write_text(path, resp.payload)?; true } catch { _ => false }
+    if (!wrote) {
+        out_ln("error: failed to write ${path}")
+        return 1
+    }
+    0
+}
+
+/// `.Some(true)` when ready, `.Some(false)` when it never will be, `.None` to poll again.
+priv fn ready_verdict(payload: str) -> Option<bool> {
+    try {
+        let raw = std.bytes.of_str(payload)
+        let cur = std.json.Cursor.new(raw.view_of())
+        let state = cur.field("state")?.as_str()?
+        if (state == "Crashed" || state == "Stopped") {
+            .Some(false)
+        } else if (state == "Running" && cur.field("bridge")?.as_bool()? && cur.field("policy")?.as_str()? == "applied") {
+            .Some(true)
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn cmd_wait_ready(run_dir: str, timeout_s: u32) -> u8 needs { droid_sys.Sys, std.sys.Stdio } {
+    let sock = "${run_dir}/ctrl.sock"
+    let deadline = droid_sys.Sys.now_ms() + timeout_s.to_u64() * 1000
+    while (true) {
+        let reply: Option<str> = try { .Some(droid_driver.ControlClient.call(sock, .StatusJson)?.payload.clone()) } catch { _ => .None }
+        if (reply is .Some(payload)) {
+            if (ready_verdict(payload) is .Some(ready)) {
+                out_ln(payload)
+                if (ready) {
+                    return 0
+                }
+                out_ln("error: container will not become ready")
+                return 1
+            }
+        }
+        if (droid_sys.Sys.now_ms() >= deadline) {
+            break
+        }
+        droid_sys.Sys.sleep_ms(READY_POLL_MS)
+    }
+    out_ln("error: not ready after ${timeout_s} s")
+    1
+}
+
+priv fn cmd_shell(args: [str]) -> u8 needs { droid_sys.Sys, std.sys.Stdio, std.sys.Env } {
+    let run_dir = default_run_dir()
+    let timeout_ms: u32 = 0
+    let i: u64 = 0
+    while (i < args.len() && (args[i] == "--run-dir" || args[i] == "--timeout")) {
+        if (bad_value(args, i)) {
+            out_ln("error: ${args[i]} needs a value")
+            return 1
+        }
+        if (args[i] == "--run-dir") {
+            run_dir = args[i + 1].clone()
+        } else {
+            let .Some(ms) = parse_u32_strict(args[i + 1]) else {
+                out_ln("error: --timeout takes milliseconds")
+                return 1
+            }
+            timeout_ms = ms
+        }
+        i += 2
+    }
+    if (i < args.len() && args[i] == "--") {
+        i += 1
+    }
+    if (i >= args.len()) {
+        out_ln("usage: blood-droid shell [--timeout MS] <cmd...>")
+        return 1
+    }
+    let command = std.text.join(args[i..args.len()].to_vec(), " ")
+    let ms = droid_driver.shell_timeout(timeout_ms.to_u64())
+    run_ctrl(run_dir, .Shell { command: command, timeout_ms: ms })
+}
+
+priv fn cmd_validate_apk(run_dir: str, args: [str]) -> u8 needs { droid_sys.Sys, std.sys.Fs, std.sys.Stdio } {
+    if (args.is_empty() || args[0].starts_with("-")) {
+        out_ln("usage: blood-droid validate-apk <apk> [--out-dir DIR] [--run-dir DIR] [--package PKG] [--activity ACT] [--tap-x X] [--tap-y Y]")
+        return 1
+    }
+    let apk = args[0].clone()
+    let value_flags: Vec<str> = ["--out-dir", "--package", "--activity", "--tap-x", "--tap-y"]
+    let bool_flags: Vec<str> = []
+    if (check_flags(args[1..args.len()], value_flags.view_of(), bool_flags.view_of()) is .Some(why)) {
+        out_ln("error: ${why}")
+        return 1
+    }
+    let out_dir = find_flag(args, "--out-dir") ?? "/tmp/blood-droid-validate"
+    let pkg_flag = find_flag(args, "--package") ?? ""
+    let activity = find_flag(args, "--activity") ?? ".MainActivity"
+    let .Some(tap_x) = i32_flag(args, "--tap-x", 180) else {
+        out_ln("error: --tap-x takes a number")
+        return 1
+    }
+    let .Some(tap_y) = i32_flag(args, "--tap-y", 420) else {
+        out_ln("error: --tap-y takes a number")
+        return 1
+    }
+    let _mk = try { std.sys.Fs.make_dir_all(out_dir)?; true } catch { _ => false }
+    let sock = "${run_dir}/ctrl.sock"
+
+    let r1 = droid_driver.ControlClient.call(sock, .Install { path: apk, replace: true }) catch {
+        _ => {
+            out_ln("FAIL: install rpc error")
+            return 1
+        }
+    }
+    if (!r1.ok) {
+        out_ln("FAIL: install ${r1.error}")
+        return 1
+    }
+    let pkg = if (!pkg_flag.is_empty()) {
+        pkg_flag
+    } else if (!r1.payload.is_empty()) {
+        r1.payload.clone()
+    } else {
+        "com.blooddroid.demo"
+    }
+    let r2 = droid_driver.ControlClient.call(sock, .Launch { package_id: pkg.clone(), activity: activity, uri: "" }) catch {
+        _ => {
+            out_ln("[FAIL] launch rpc error")
+            return 1
+        }
+    }
+    if (!r2.ok) {
+        out_ln("[FAIL] launch ${r2.error}")
+        return 1
+    }
+    droid_sys.Sys.sleep_ms(100)
+    let s1 = run_ctrl(run_dir, .Screenshot { path: "${out_dir}/01_initial.png" })
+    if (s1 != 0) {
+        out_ln("[FAIL] initial screenshot failed")
+        return 1
+    }
+    let tp = run_ctrl(run_dir, .Tap { x: tap_x, y: tap_y })
+    if (tp != 0) {
+        out_ln("[FAIL] tap failed")
+        return 1
+    }
+    droid_sys.Sys.sleep_ms(100)
+    let s2 = run_ctrl(run_dir, .Screenshot { path: "${out_dir}/02_after_tap.png" })
+    if (s2 != 0) {
+        out_ln("[FAIL] post-tap screenshot failed")
+        return 1
+    }
+    let lc = run_ctrl(run_dir, .Logcat { lines: 20, tag: "", pid: 0 })
+    if (lc != 0) {
+        out_ln("[FAIL] logcat failed")
+        return 1
+    }
+    out_ln("PASS: validate-apk finished (pkg=${pkg})")
+    0
+}
+
+priv fn usage() needs { std.sys.Stdio } {
+    out_ln("blood-droid — standalone Android container runtime & headless test driver")
+    out_ln("commands (all take --run-dir DIR; shell options go before the command):")
+    out_ln("  check-host [--json]")
+    out_ln("  image <fetch|strip|info> [...]")
+    out_ln("  up [--run-dir DIR] [--width W] [--height H] [--demo] [--image PATH] [--cgroup PATH] [--container-id ID] [--firewall unrestricted|strict]")
+    out_ln("  status [--json] | wait-ready [--timeout SEC] | freeze | thaw | down")
+    out_ln("  install <apk> | launch <pkg> [activity] | force-stop <pkg> | uninstall <pkg> | clear-data <pkg>")
+    out_ln("  shell [--timeout MS] <cmd...> | ui-dump [out.xml]")
+    out_ln("  screenshot <out.png> | tap <x> <y> | swipe <x1> <y1> <x2> <y2> [steps]")
+    out_ln("  type <text> | key <name|evdev code> | firewall <get|list|grant|revoke> [perm] | firewall <perm> <allow|deny> | logcat [lines] [--tag TAG] [--pid PID]")
+    out_ln("  apps [--refresh] | notices | clipboard [get | set <text>]")
+    out_ln("  validate-apk <apk> [--out-dir DIR] [--run-dir DIR] [--package PKG] [--activity ACT] [--tap-x X] [--tap-y Y]")
+    out_ln("  demo-client [--run-dir DIR] [--width W] [--height H]")
+    out_ln("  proof-suite <out_dir>")
+    out_ln("  version | --version | -V")
+    out_ln("  help | --help | -h (also after any command)")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, droid_sys.Live } {
+        let raw_args = std.os.args()
+        if (raw_args.is_empty()) {
+            usage()
+            return 0
+        }
+        let cmd = raw_args[0].clone()
+        let tail = raw_args.slice(1, raw_args.len())
+
+        if (is_help_flag(cmd) || cmd == "help" || wants_help(cmd, tail.view_of())) {
+            usage()
+            return 0
+        }
+        if (cmd == "--version" || cmd == "-V" || cmd == "version") {
+            out_ln("blood-droid 2.1.0")
+            return 0
+        }
+        if (cmd == "shell") {
+            return cmd_shell(tail.view_of())
+        }
+        let (run_dir, args, run_dir_ok) = split_run_dir(cmd, tail.view_of())
+        if (!run_dir_ok) {
+            out_ln("error: --run-dir needs a value")
+            return 1
+        }
+        if (cmd == "check-host") {
+            return cmd_check_host(args.view_of())
+        }
+        if (cmd == "image") {
+            return cmd_image(args.view_of())
+        }
+        if (cmd == "up") {
+            return cmd_up(run_dir, args.view_of())
+        }
+        if (cmd == "demo-client") {
+            let value_flags: Vec<str> = ["--width", "--height"]
+            let bool_flags: Vec<str> = []
+            if (check_flags(args.view_of(), value_flags.view_of(), bool_flags.view_of()) is .Some(why)) {
+                out_ln("error: ${why}")
+                return 1
+            }
+            let .Some(w) = u32_flag(args.view_of(), "--width", 360) else {
+                out_ln("error: --width takes a number")
+                return 1
+            }
+            let .Some(h) = u32_flag(args.view_of(), "--height", 640) else {
+                out_ln("error: --height takes a number")
+                return 1
+            }
+            if (w < 64 || w > 4096 || h < 64 || h > 4096) {
+                out_ln("error: display dimensions must be in 64..=4096, got ${w}x${h}")
+                return 1
+            }
+            return run_demo_client(run_dir, w, h)
+        }
+        if (cmd == "proof-suite") {
+            if (!args.is_empty() && args[0].starts_with("-")) {
+                out_ln("usage: blood-droid proof-suite <out_dir>")
+                return 1
+            }
+            let out_dir = if (args.is_empty()) { "/tmp/blood-droid-proof" } else { args[0].clone() }
+            let exe = std.sys.Env.var("BLOOD_DROID_BIN") ?? "/proc/self/exe"
+            return run_proof_suite(exe, out_dir)
+        }
+        if (cmd == "validate-apk") {
+            return cmd_validate_apk(run_dir, args.view_of())
+        }
+
+        if (cmd == "status") {
+            if (args.is_empty()) { return run_ctrl(run_dir, .Status) }
+            if (args.len() == 1 && args[0] == "--json") { return run_ctrl(run_dir, .StatusJson) }
+            out_ln("usage: blood-droid status [--json]")
+            return 1
+        }
+        if (cmd == "wait-ready") {
+            let value_flags: Vec<str> = ["--timeout"]
+            let bool_flags: Vec<str> = []
+            if (check_flags(args.view_of(), value_flags.view_of(), bool_flags.view_of()) is .Some(why)) {
+                out_ln("error: ${why}")
+                return 1
+            }
+            let .Some(timeout_s) = u32_flag(args.view_of(), "--timeout", 60) else {
+                out_ln("error: --timeout takes seconds")
+                return 1
+            }
+            return cmd_wait_ready(run_dir, timeout_s)
+        }
+        if (cmd == "uninstall" || cmd == "clear-data") {
+            if (args.len() != 1 || args[0].starts_with("-")) { out_ln("usage: blood-droid ${cmd} <pkg>"); return 1 }
+            if (cmd == "uninstall") { return run_ctrl(run_dir, .Uninstall { package_id: args[0].clone() }) }
+            return run_ctrl(run_dir, .ClearData { package_id: args[0].clone() })
+        }
+        if (cmd == "ui-dump") {
+            if (args.len() > 1 || (args.len() == 1 && args[0].starts_with("-"))) {
+                out_ln("usage: blood-droid ui-dump [out.xml]")
+                return 1
+            }
+            if (args.is_empty()) { return run_ctrl(run_dir, .UiDump) }
+            return cmd_ui_dump(run_dir, args[0])
+        }
+        if (cmd == "freeze") { return run_ctrl(run_dir, .Freeze) }
+        if (cmd == "thaw") { return run_ctrl(run_dir, .Thaw) }
+        if (cmd == "down") { return run_ctrl(run_dir, .Down) }
+        if (cmd == "install") {
+            if (args.is_empty()) { out_ln("usage: blood-droid install <apk>"); return 1 }
+            return run_ctrl(run_dir, .Install { path: args[0].clone(), replace: true })
+        }
+        if (cmd == "launch") {
+            if (args.is_empty() || args[0].starts_with("-")) { out_ln("usage: blood-droid launch <pkg> [activity]"); return 1 }
+            let act = if (args.len() > 1) { args[1].clone() } else { "" }
+            return run_ctrl(run_dir, .Launch { package_id: args[0].clone(), activity: act, uri: "" })
+        }
+        if (cmd == "force-stop") {
+            if (args.is_empty() || args[0].starts_with("-")) { out_ln("usage: blood-droid force-stop <pkg>"); return 1 }
+            return run_ctrl(run_dir, .ForceStop { package_id: args[0].clone() })
+        }
+        if (cmd == "screenshot") {
+            if (args.is_empty()) { out_ln("usage: blood-droid screenshot <out.png>"); return 1 }
+            return run_ctrl(run_dir, .Screenshot { path: args[0].clone() })
+        }
+        if (cmd == "tap") {
+            if (args.len() != 2) { out_ln("usage: blood-droid tap <x> <y>"); return 1 }
+            let .Some(x) = parse_i32_strict(args[0]) else { out_ln("error: not a number: ${args[0]}"); return 1 }
+            let .Some(y) = parse_i32_strict(args[1]) else { out_ln("error: not a number: ${args[1]}"); return 1 }
+            return run_ctrl(run_dir, .Tap { x: x, y: y })
+        }
+        if (cmd == "swipe") {
+            if (args.len() < 4 || args.len() > 5) { out_ln("usage: blood-droid swipe <x1> <y1> <x2> <y2> [steps]"); return 1 }
+            let coords: Vec<i32> = []
+            for i in 0..4 {
+                let .Some(v) = parse_i32_strict(args[i]) else { out_ln("error: not a number: ${args[i]}"); return 1 }
+                coords.push(v)
+            }
+            let steps: u32 = if (args.len() > 4) {
+                let .Some(n) = parse_u32_strict(args[4]) else { out_ln("error: not a number: ${args[4]}"); return 1 }
+                n
+            } else {
+                6
+            }
+            return run_ctrl(run_dir, .Swipe { x1: coords[0], y1: coords[1], x2: coords[2], y2: coords[3], steps: steps })
+        }
+        if (cmd == "type") {
+            if (args.is_empty()) { out_ln("usage: blood-droid type <text>"); return 1 }
+            return run_ctrl(run_dir, .TypeText { text: args[0].clone() })
+        }
+        if (cmd == "key") {
+            if (args.is_empty()) { out_ln("usage: blood-droid key <name|evdev code>"); return 1 }
+            let .Some(keycode) = droid_driver.Keymap.parse_key_name(args[0]) else {
+                out_ln("unknown key: ${args[0]} (use back|home|enter|del|esc|tab|space|up|down|left|right|power|volup|voldown|menu or a Linux evdev code)")
+                return 1
+            }
+            return run_ctrl(run_dir, .Key { keycode: keycode })
+        }
+        if (cmd == "firewall") {
+            if (args.is_empty() || args[0] == "get" || args[0] == "list") {
+                return run_ctrl(run_dir, .FirewallGet)
+            }
+            // `firewall <perm> <allow|deny>` or `firewall <grant|revoke> <perm>`.
+            let perm_first = parse_perm(args[0]).is_some()
+            let op = if (perm_first) {
+                if (args.len() > 1) { args[1].clone() } else { "" }
+            } else {
+                args[0].clone()
+            }
+            let perm_name = if (perm_first) { args[0].clone() } else if (args.len() > 1) { args[1].clone() } else { "" }
+            let .Some(perm) = parse_perm(perm_name) else {
+                out_ln("unknown permission: ${perm_name} (use camera|mic|gps|clipboard|contacts|notifications)")
+                return 1
+            }
+            if (op == "grant" || op == "allow") {
+                return run_ctrl(run_dir, .FirewallSet { perm: perm, allow: true })
+            }
+            if (op == "revoke" || op == "deny") {
+                return run_ctrl(run_dir, .FirewallSet { perm: perm, allow: false })
+            }
+            out_ln("usage: blood-droid firewall <get|list|grant|revoke> [perm] | <perm> <allow|deny>")
+            return 1
+        }
+        if (cmd == "apps") {
+            if (args.is_empty()) { return run_ctrl(run_dir, .Apps { refresh: false }) }
+            if (args.len() == 1 && args[0] == "--refresh") { return run_ctrl(run_dir, .Apps { refresh: true }) }
+            out_ln("usage: blood-droid apps [--refresh]")
+            return 1
+        }
+        if (cmd == "notices") { return run_ctrl(run_dir, .Notices) }
+        if (cmd == "clipboard") {
+            if (args.is_empty() || args[0] == "get") { return run_ctrl(run_dir, .ClipboardGet) }
+            if (args[0] == "set" && args.len() > 1) { return run_ctrl(run_dir, .ClipboardSet { text: args[1].clone() }) }
+            out_ln("usage: blood-droid clipboard [get | set <text>]")
+            return 1
+        }
+        if (cmd == "logcat") {
+            let lines: u32 = 50
+            let tag = ""
+            let pid: u32 = 0
+            let i: u64 = 0
+            while (i < args.len()) {
+                if (args[i] == "--tag" || args[i] == "--pid") {
+                    if (bad_value(args.view_of(), i)) { out_ln("error: ${args[i]} needs a value"); return 1 }
+                    if (args[i] == "--tag") {
+                        tag = args[i + 1].clone()
+                    } else {
+                        let .Some(n) = parse_u32_strict(args[i + 1]) else { out_ln("error: --pid takes a number"); return 1 }
+                        pid = n
+                    }
+                    i += 2
+                } else {
+                    let .Some(n) = parse_u32_strict(args[i]) else { out_ln("error: not a number: ${args[i]}"); return 1 }
+                    lines = n
+                    i += 1
+                }
+            }
+            return run_ctrl(run_dir, .Logcat { lines: lines, tag: tag, pid: pid })
+        }
+        usage()
+        1
+    }
+}

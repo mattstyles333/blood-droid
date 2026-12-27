@@ -1,0 +1,16 @@
+on early-init
+    setprop sys.use_memfd true
+
+on boot
+    class_start main
+    class_start late_start
+
+# The bridge also restarts a deadlocked vendor composer, even with no host
+# connected. BLOOD_DROID_WATCHDOG: "always" (default), "boot-only" (only until
+# sys.boot_completed=1) or "off". To change it, add inside the service:
+#     setenv BLOOD_DROID_WATCHDOG boot-only
+service blood-droid-bridge /system/bin/blood-droid-bridge --socket /run/blood-droid/bridge.sock
+    class main
+    user root
+    group root inet
+    restart_period 2

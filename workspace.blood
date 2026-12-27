@@ -1,0 +1,12 @@
+/// blood-droid workspace: standalone Blood Android container runtime & headless APK test driver.
+Workspace {
+    toolchain: "0.0.25"
+    members: [
+        "pkg/sys",
+        "pkg/wayland",
+        "pkg/runtime",
+        "pkg/driver",
+        "pkg/tear_host",
+        "apps/blood-droid",
+    ]
+}

@@ -1,0 +1,8 @@
+/// `droid_wayland`: pure-Blood headless Wayland wire server, client & PNG capture.
+Package {
+    name: "droid_wayland"
+    deps: [
+        Dep { name: "droid_sys" },
+        Dep { name: "image", source: .Blood },
+    ]
+}

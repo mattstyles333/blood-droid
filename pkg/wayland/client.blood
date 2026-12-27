@@ -1,0 +1,479 @@
+// `droid_wayland`: pure-Blood headless Wayland binary wire client.
+namespace droid_wayland
+
+pub struct WaylandClient {
+    pub connected: bool
+    priv sock_fd: i32
+    priv next_id: u32
+    priv registry_id: u32
+    priv compositor_id: u32
+    priv shm_id: u32
+    priv wm_base_id: u32
+    priv seat_id: u32
+    priv touch_id: u32
+    priv keyboard_id: u32
+    priv surface_id: u32
+    priv xdg_surface_id: u32
+    priv toplevel_id: u32
+    priv width: u32
+    priv height: u32
+    priv commit_seq: u64
+    // The attached `wl_buffer`, destroyed once the next one is committed.
+    priv buffer_id: u32
+    priv rx_buf: Vec<u8>
+    priv tx_buf: Vec<u8>
+}
+
+pub fn WaylandClient.disconnected() -> WaylandClient {
+    WaylandClient {
+        connected: false
+        sock_fd: -1
+        next_id: 2
+        registry_id: 0
+        compositor_id: 0
+        shm_id: 0
+        wm_base_id: 0
+        seat_id: 0
+        touch_id: 0
+        keyboard_id: 0
+        surface_id: 0
+        xdg_surface_id: 0
+        toplevel_id: 0
+        width: DEFAULT_OUTPUT_W
+        height: DEFAULT_OUTPUT_H
+        commit_seq: 0
+        buffer_id: 0
+        rx_buf: []
+        tx_buf: []
+    }
+}
+
+priv fn client_alloc_id(mut c: WaylandClient) -> u32 {
+    let id = c.next_id
+    c.next_id += 1
+    id
+}
+
+priv fn client_push_bytes(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() {
+        dst.push(src[i])
+    }
+}
+
+priv fn client_emit_u32_req(mut tx: Vec<u8>, obj_id: u32, opcode: u16, arg: u32) fails { WireError } {
+    let body = std.bytes.Bytes.with_capacity(4)
+    encode_u32(mut body, arg)
+    let bv = std.bytes.Bytes.into_vec(move body)
+    let pkt = finish_message(obj_id, opcode, bv.view_of())?
+    client_push_bytes(mut tx, pkt.view_of())
+}
+
+priv fn client_emit_str_req(mut tx: Vec<u8>, obj_id: u32, opcode: u16, s: str) fails { WireError } {
+    let body = std.bytes.Bytes.new()
+    encode_string(mut body, s)
+    let bv = std.bytes.Bytes.into_vec(move body)
+    let pkt = finish_message(obj_id, opcode, bv.view_of())?
+    client_push_bytes(mut tx, pkt.view_of())
+}
+
+priv fn client_emit_bind(
+    mut tx: Vec<u8>,
+    reg_id: u32,
+    name: u32,
+    iface: str,
+    ver: u32,
+    new_id: u32
+) fails { WireError } {
+    let body = std.bytes.Bytes.new()
+    encode_u32(mut body, name)
+    encode_string(mut body, iface)
+    encode_u32(mut body, ver)
+    encode_u32(mut body, new_id)
+    let bv = std.bytes.Bytes.into_vec(move body)
+    let pkt = finish_message(reg_id, WL_REGISTRY_REQ_BIND, bv.view_of())?
+    client_push_bytes(mut tx, pkt.view_of())
+}
+
+pub fn WaylandClient.new(
+    app_id: str,
+    title: str,
+    w: u32,
+    h: u32
+) -> WaylandClient fails { WireError } {
+    if (w == 0 || h == 0 || w > MAX_SURFACE_DIM || h > MAX_SURFACE_DIM) {
+        fail .BoundsExceeded
+    }
+    let c = WaylandClient.disconnected()
+    c.connected = true
+    c.width = w
+    c.height = h
+
+    let reg_id = client_alloc_id(mut c)
+    let sync_id = client_alloc_id(mut c)
+    c.registry_id = reg_id
+    client_emit_u32_req(mut c.tx_buf, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, reg_id)?
+    client_emit_u32_req(mut c.tx_buf, WL_DISPLAY_ID, WL_DISPLAY_REQ_SYNC, sync_id)?
+
+    let comp_id = client_alloc_id(mut c)
+    let shm_id = client_alloc_id(mut c)
+    let wm_id = client_alloc_id(mut c)
+    let seat_id = client_alloc_id(mut c)
+    c.compositor_id = comp_id
+    c.shm_id = shm_id
+    c.wm_base_id = wm_id
+    c.seat_id = seat_id
+
+    client_emit_bind(mut c.tx_buf, reg_id, GLOBAL_WL_COMPOSITOR, IFACE_WL_COMPOSITOR, VER_WL_COMPOSITOR, comp_id)?
+    client_emit_bind(mut c.tx_buf, reg_id, GLOBAL_WL_SHM, IFACE_WL_SHM, VER_WL_SHM, shm_id)?
+    client_emit_bind(mut c.tx_buf, reg_id, GLOBAL_XDG_WM_BASE, IFACE_XDG_WM_BASE, VER_XDG_WM_BASE, wm_id)?
+    client_emit_bind(mut c.tx_buf, reg_id, GLOBAL_WL_SEAT, IFACE_WL_SEAT, VER_WL_SEAT, seat_id)?
+
+    let touch_id = client_alloc_id(mut c)
+    let kbd_id = client_alloc_id(mut c)
+    c.touch_id = touch_id
+    c.keyboard_id = kbd_id
+    client_emit_u32_req(mut c.tx_buf, seat_id, WL_SEAT_REQ_GET_TOUCH, touch_id)?
+    client_emit_u32_req(mut c.tx_buf, seat_id, WL_SEAT_REQ_GET_KEYBOARD, kbd_id)?
+
+    let surf_id = client_alloc_id(mut c)
+    let xdg_id = client_alloc_id(mut c)
+    let tl_id = client_alloc_id(mut c)
+    c.surface_id = surf_id
+    c.xdg_surface_id = xdg_id
+    c.toplevel_id = tl_id
+
+    client_emit_u32_req(mut c.tx_buf, comp_id, WL_COMPOSITOR_REQ_CREATE_SURFACE, surf_id)?
+    let xbody = std.bytes.Bytes.with_capacity(8)
+    encode_u32(mut xbody, xdg_id)
+    encode_u32(mut xbody, surf_id)
+    let xv = std.bytes.Bytes.into_vec(move xbody)
+    let xpkt = finish_message(wm_id, XDG_WM_BASE_REQ_GET_XDG_SURFACE, xv.view_of())?
+    client_push_bytes(mut c.tx_buf, xpkt.view_of())
+
+    client_emit_u32_req(mut c.tx_buf, xdg_id, XDG_SURFACE_REQ_GET_TOPLEVEL, tl_id)?
+    client_emit_str_req(mut c.tx_buf, tl_id, XDG_TOPLEVEL_REQ_SET_APP_ID, app_id)?
+    client_emit_str_req(mut c.tx_buf, tl_id, XDG_TOPLEVEL_REQ_SET_TITLE, title)?
+
+    let commit_pkt = build_empty_message(surf_id, WL_SURFACE_REQ_COMMIT)
+    client_push_bytes(mut c.tx_buf, commit_pkt.view_of())
+    c
+}
+
+pub fn WaylandClient.drain_tx(mut c: WaylandClient) -> Vec<u8> {
+    std.mem.take(mut c.tx_buf)
+}
+
+pub fn WaylandClient.poll_bytes(mut c: WaylandClient, data: [u8]) -> Vec<InputEvent> fails { WireError } {
+    if (!c.connected) {
+        fail .Protocol("client disconnected")
+    }
+    client_push_bytes(mut c.rx_buf, data)
+    let events: Vec<InputEvent> = []
+    while (c.rx_buf.len() >= WIRE_HEADER_SIZE) {
+        let hdr = decode_header(c.rx_buf.view_of(), 0)?
+        let msg_size = hdr.size.to_u64()
+        if (c.rx_buf.len() < msg_size) {
+            break
+        }
+        let payload = Vec.with_capacity(msg_size - WIRE_HEADER_SIZE)
+        for i in WIRE_HEADER_SIZE..msg_size {
+            payload.push(c.rx_buf[i])
+        }
+        let rest = Vec.with_capacity(c.rx_buf.len() - msg_size)
+        for i in msg_size..c.rx_buf.len() {
+            rest.push(c.rx_buf[i])
+        }
+        c.rx_buf = rest
+        let pos: u64 = 0
+        let limit = payload.len()
+        if (hdr.object_id == c.touch_id) {
+            if (hdr.opcode == WL_TOUCH_EVT_DOWN) {
+                let _ser = decode_u32(payload.view_of(), mut pos, limit)?
+                let _ts = decode_u32(payload.view_of(), mut pos, limit)?
+                let _sid = decode_u32(payload.view_of(), mut pos, limit)?
+                let id = decode_i32(payload.view_of(), mut pos, limit)?
+                let xf = decode_fixed(payload.view_of(), mut pos, limit)?
+                let yf = decode_fixed(payload.view_of(), mut pos, limit)?
+                events.push(InputEvent.Touch {
+                    action: TouchAction.Down
+                    id: id
+                    x: fixed_to_i32(xf)
+                    y: fixed_to_i32(yf)
+                })
+            } else if (hdr.opcode == WL_TOUCH_EVT_MOTION) {
+                let _ts = decode_u32(payload.view_of(), mut pos, limit)?
+                let id = decode_i32(payload.view_of(), mut pos, limit)?
+                let xf = decode_fixed(payload.view_of(), mut pos, limit)?
+                let yf = decode_fixed(payload.view_of(), mut pos, limit)?
+                events.push(InputEvent.Touch {
+                    action: TouchAction.Motion
+                    id: id
+                    x: fixed_to_i32(xf)
+                    y: fixed_to_i32(yf)
+                })
+            } else if (hdr.opcode == WL_TOUCH_EVT_UP) {
+                let _ser = decode_u32(payload.view_of(), mut pos, limit)?
+                let _ts = decode_u32(payload.view_of(), mut pos, limit)?
+                let id = decode_i32(payload.view_of(), mut pos, limit)?
+                events.push(InputEvent.Touch {
+                    action: TouchAction.Up
+                    id: id
+                    x: 0
+                    y: 0
+                })
+            }
+        } else if (hdr.object_id == c.keyboard_id && hdr.opcode == WL_KEYBOARD_EVT_KEY) {
+            let _ser = decode_u32(payload.view_of(), mut pos, limit)?
+            let _ts = decode_u32(payload.view_of(), mut pos, limit)?
+            let key = decode_u32(payload.view_of(), mut pos, limit)?
+            let state = decode_u32(payload.view_of(), mut pos, limit)?
+            events.push(InputEvent.Key {
+                keycode: key
+                pressed: state != 0
+            })
+        } else if (hdr.object_id == c.xdg_surface_id && hdr.opcode == XDG_SURFACE_EVT_CONFIGURE) {
+            let serial = decode_u32(payload.view_of(), mut pos, limit)?
+            client_emit_u32_req(mut c.tx_buf, c.xdg_surface_id, XDG_SURFACE_REQ_ACK_CONFIGURE, serial)?
+        } else if (hdr.object_id == c.wm_base_id && hdr.opcode == XDG_WM_BASE_EVT_PING) {
+            let serial = decode_u32(payload.view_of(), mut pos, limit)?
+            client_emit_u32_req(mut c.tx_buf, c.wm_base_id, XDG_WM_BASE_REQ_PONG, serial)?
+        }
+    }
+    events
+}
+
+pub fn WaylandClient.close(move s: WaylandClient) needs { droid_sys.Sys } {
+    if (s.sock_fd >= 0) {
+        if (s.toplevel_id != 0) {
+            let pkt = build_empty_message(s.toplevel_id, XDG_TOPLEVEL_REQ_DESTROY)
+            let _ok = try { client_send_raw(s.sock_fd, pkt.view_of())?; true } catch { _ => false }
+        }
+        if (s.xdg_surface_id != 0) {
+            let pkt = build_empty_message(s.xdg_surface_id, XDG_SURFACE_REQ_DESTROY)
+            let _ok = try { client_send_raw(s.sock_fd, pkt.view_of())?; true } catch { _ => false }
+        }
+        if (s.surface_id != 0) {
+            let pkt = build_empty_message(s.surface_id, WL_SURFACE_REQ_DESTROY)
+            let _ok = try { client_send_raw(s.sock_fd, pkt.view_of())?; true } catch { _ => false }
+        }
+        let _closed = try {
+            droid_sys.Sys.close_fd(s.sock_fd)?
+            true
+        } catch {
+            _ => false
+        }
+    }
+}
+
+priv fn client_try_close_fd(fd: i32) needs { droid_sys.Sys } {
+    if (fd >= 0) {
+        let _closed = try {
+            droid_sys.Sys.close_fd(fd)?
+            true
+        } catch {
+            _ => false
+        }
+    }
+}
+
+priv fn client_send_all(fd: i32, msg: [u8], fds: [i32]) needs { droid_sys.Sys } fails { WireError } {
+    if (fd < 0) {
+        fail .Protocol("client socket closed")
+    }
+    let total = msg.len()
+    if (total == 0 && fds.is_empty()) {
+        return
+    }
+    let sent: u64 = 0
+    let retries: u32 = 0
+    let empty_fds: Vec<i32> = []
+    while (sent < total || (sent == 0 && !fds.is_empty())) {
+        let chunk = msg[sent..total]
+        let pass_fds = if (sent == 0) { fds } else { empty_fds.view_of() }
+        let n_opt: Option<u64> = try {
+            .Some(droid_sys.Sys.send_fds(fd, chunk, pass_fds)?)
+        } catch {
+            droid_sys.SysError.Again => .None
+            e => { fail .Sys(e) }
+        }
+        if (n_opt is .Some(n)) {
+            if (n == 0) {
+                fail .Protocol("short write on socket")
+            }
+            sent += n
+            retries = 0
+        } else {
+            retries += 1
+            if (retries >= 64) {
+                fail .Sys(droid_sys.SysError.Again)
+            }
+            droid_sys.Sys.sleep_ms(1)
+        }
+    }
+}
+
+priv fn client_send_raw(fd: i32, msg: [u8]) needs { droid_sys.Sys } fails { WireError } {
+    let empty_fds: Vec<i32> = []
+    client_send_all(fd, msg, empty_fds.view_of())?
+}
+
+priv fn client_send_with_fd(fd: i32, msg: [u8], pass_fd: i32) needs { droid_sys.Sys } fails { WireError } {
+    let fds: Vec<i32> = [pass_fd]
+    client_send_all(fd, msg, fds.view_of())?
+}
+
+priv fn client_flush_tx(mut c: WaylandClient) needs { droid_sys.Sys } fails { WireError } {
+    if (c.sock_fd < 0 || c.tx_buf.is_empty()) {
+        return
+    }
+    let out = std.mem.take(mut c.tx_buf)
+    client_send_raw(c.sock_fd, out.view_of())?
+}
+
+pub fn WaylandClient.connect(
+    sock_path: str,
+    app_id: str,
+    title: str,
+    w: u32,
+    h: u32
+) -> WaylandClient needs { droid_sys.Sys } fails { WireError } {
+    let c = WaylandClient.new(app_id, title, w, h)?
+    let fd = droid_sys.Sys.unix_connect(sock_path) catch {
+        e => { fail .Sys(e) }
+    }
+    c.sock_fd = fd
+    let flush_res: Result<bool, WireError> = try {
+        client_flush_tx(mut c)?
+        .Ok(true)
+    } catch {
+        err => { .Err(err) }
+    }
+    if (flush_res is .Err(err)) {
+        client_try_close_fd(fd)
+        fail err
+    }
+    c
+}
+
+pub fn WaylandClient.commit_rgba(
+    mut s: WaylandClient,
+    rgba: [u8]
+) -> u64 needs { droid_sys.Sys } fails { WireError } {
+    if (s.sock_fd < 0 || !s.connected) {
+        fail .Protocol("client disconnected")
+    }
+    let stride = s.width.to_u64() * 4
+    let expected = stride * s.height.to_u64()
+    if (rgba.len() != expected) {
+        fail .BoundsExceeded
+    }
+    let bgra = rgba_to_bgra(rgba)
+    let shm = droid_sys.Sys.memfd_create("droid-shm", expected) catch {
+        e => { fail .Sys(e) }
+    }
+    let write_res: Result<u64, WireError> = try {
+        let n = droid_sys.Sys.shm_write(shm.fd, 0, bgra.view_of()) catch {
+            e => { fail .Sys(e) }
+        }
+        .Ok(n)
+    } catch {
+        err => { .Err(err) }
+    }
+    if (write_res is .Err(err)) {
+        client_try_close_fd(shm.fd)
+        fail err
+    }
+
+    let pool_id = client_alloc_id(mut s)
+    let buf_id = client_alloc_id(mut s)
+
+    let pbody = std.bytes.Bytes.with_capacity(8)
+    encode_u32(mut pbody, pool_id)
+    encode_i32(mut pbody, expected.to_i32())
+    let pv = std.bytes.Bytes.into_vec(move pbody)
+    let ppkt = finish_message(s.shm_id, WL_SHM_REQ_CREATE_POOL, pv.view_of())?
+    let send_res: Result<bool, WireError> = try {
+        client_send_with_fd(s.sock_fd, ppkt.view_of(), shm.fd)?
+        .Ok(true)
+    } catch {
+        err => { .Err(err) }
+    }
+    client_try_close_fd(shm.fd)
+    if (send_res is .Err(err)) {
+        fail err
+    }
+
+    let bbody = std.bytes.Bytes.with_capacity(24)
+    encode_u32(mut bbody, buf_id)
+    encode_i32(mut bbody, 0)
+    encode_i32(mut bbody, s.width.to_i32())
+    encode_i32(mut bbody, s.height.to_i32())
+    encode_i32(mut bbody, stride.to_i32())
+    encode_u32(mut bbody, WL_SHM_FORMAT_ARGB8888)
+    let bv = std.bytes.Bytes.into_vec(move bbody)
+    let bpkt = finish_message(pool_id, WL_SHM_POOL_REQ_CREATE_BUFFER, bv.view_of())?
+    client_send_raw(s.sock_fd, bpkt.view_of())?
+
+    let abody = std.bytes.Bytes.with_capacity(12)
+    encode_u32(mut abody, buf_id)
+    encode_i32(mut abody, 0)
+    encode_i32(mut abody, 0)
+    let av = std.bytes.Bytes.into_vec(move abody)
+    let apkt = finish_message(s.surface_id, WL_SURFACE_REQ_ATTACH, av.view_of())?
+    client_send_raw(s.sock_fd, apkt.view_of())?
+
+    let dbody = std.bytes.Bytes.with_capacity(16)
+    encode_i32(mut dbody, 0)
+    encode_i32(mut dbody, 0)
+    encode_i32(mut dbody, s.width.to_i32())
+    encode_i32(mut dbody, s.height.to_i32())
+    let dv = std.bytes.Bytes.into_vec(move dbody)
+    let dpkt = finish_message(s.surface_id, WL_SURFACE_REQ_DAMAGE, dv.view_of())?
+    client_send_raw(s.sock_fd, dpkt.view_of())?
+
+    let cpkt = build_empty_message(s.surface_id, WL_SURFACE_REQ_COMMIT)
+    client_send_raw(s.sock_fd, cpkt.view_of())?
+
+    let pdestroy = build_empty_message(pool_id, WL_SHM_POOL_REQ_DESTROY)
+    client_send_raw(s.sock_fd, pdestroy.view_of())?
+
+    if (s.buffer_id != 0) {
+        let old = build_empty_message(s.buffer_id, WL_BUFFER_REQ_DESTROY)
+        client_send_raw(s.sock_fd, old.view_of())?
+    }
+    s.buffer_id = buf_id
+    s.commit_seq += 1
+    s.commit_seq
+}
+
+pub fn WaylandClient.poll_events(
+    mut s: WaylandClient,
+    timeout_ms: i32
+) -> Vec<InputEvent> needs { droid_sys.Sys } fails { WireError } {
+    if (s.sock_fd < 0 || !s.connected) {
+        fail .Protocol("client disconnected")
+    }
+    let readable = droid_sys.Sys.poll_readable(s.sock_fd, timeout_ms) catch {
+        e => { fail .Sys(e) }
+    }
+    let events: Vec<InputEvent> = []
+    if (readable) {
+        let msg_opt: Option<droid_sys.RecvMsg> = try {
+            .Some(droid_sys.Sys.recv_fds(s.sock_fd, 65536, 8)?)
+        } catch {
+            droid_sys.SysError.Again => .None
+            e => { fail .Sys(e) }
+        }
+        if (msg_opt is .Some(msg)) {
+            for i in 0..msg.fds.len() {
+                client_try_close_fd(msg.fds[i])
+            }
+            let parsed = WaylandClient.poll_bytes(mut s, msg.bytes.view_of())?
+            for i in 0..parsed.len() {
+                events.push(parsed[i])
+            }
+            client_flush_tx(mut s)?
+        }
+    }
+    events
+}

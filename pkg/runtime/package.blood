@@ -1,0 +1,7 @@
+/// `droid_runtime`: Android container supervisor, permission firewall & bridge protocol.
+Package {
+    name: "droid_runtime"
+    deps: [
+        Dep { name: "droid_sys" },
+    ]
+}

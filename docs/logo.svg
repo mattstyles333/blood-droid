@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 120" width="480" height="120" role="img" aria-label="blood-droid">
+<rect x="1" y="1" width="478" height="118" rx="22" fill="#0d1117" stroke="#2b3545" stroke-width="2"/>
+<g transform="translate(14 12) scale(0.75)">
+<rect x="15" y="15" width="98" height="98" rx="23" fill="none" stroke="#3b82f6" stroke-width="6"/>
+<path fill="none" stroke="#e63946" stroke-width="6" stroke-linecap="round" d="M48 45L39 32M80 45L89 32"/>
+<path fill="#e63946" d="M34 70A30 30 0 0 1 94 70Z"/>
+<circle cx="51" cy="56.5" r="5" fill="#f8fafc"/>
+<circle cx="77" cy="56.5" r="5" fill="#f8fafc"/>
+<rect x="34" y="76" width="60" height="9" rx="4.5" fill="#eef2f7"/>
+<rect x="34" y="90" width="60" height="9" rx="4.5" fill="#e63946"/>
+</g>
+<path fill="none" stroke="#f8fafc" stroke-width="9.5" stroke-linecap="round" stroke-linejoin="round" d="M124.75 40.75L124.75 67.75M124.75 67.75A11.5 11.5 0 1 1 147.75 67.75A11.5 11.5 0 1 1 124.75 67.75ZM161.75 40.75L161.75 79.25M176.75 67.75A11.5 11.5 0 1 1 199.75 67.75A11.5 11.5 0 1 1 176.75 67.75ZM212.25 67.75A11.5 11.5 0 1 1 235.25 67.75A11.5 11.5 0 1 1 212.25 67.75ZM247.75 67.75A11.5 11.5 0 1 1 270.75 67.75A11.5 11.5 0 1 1 247.75 67.75ZM270.75 40.75L270.75 67.75"/>
+<path fill="none" stroke="#64748b" stroke-width="9.5" stroke-linecap="round" stroke-linejoin="round" d="M286.25 67.75L293.25 67.75"/>
+<path fill="none" stroke="#e63946" stroke-width="9.5" stroke-linecap="round" stroke-linejoin="round" d="M308.75 67.75A11.5 11.5 0 1 1 331.75 67.75A11.5 11.5 0 1 1 308.75 67.75ZM331.75 40.75L331.75 67.75M347.75 56.25L347.75 79.25M347.75 67.75A11.5 11.5 0 0 1 368.06 60.36M380.06 67.75A11.5 11.5 0 1 1 403.06 67.75A11.5 11.5 0 1 1 380.06 67.75ZM417.56 40.75L417.56 40.75M417.56 56.25L417.56 79.25M433.56 67.75A11.5 11.5 0 1 1 456.56 67.75A11.5 11.5 0 1 1 433.56 67.75ZM456.56 40.75L456.56 67.75"/>
+</svg>

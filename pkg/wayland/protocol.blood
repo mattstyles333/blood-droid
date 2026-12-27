@@ -1,0 +1,359 @@
+// `droid_wayland`: Wayland core, xdg-shell, output, seat, viewporter, and dmabuf constants & helpers.
+namespace droid_wayland
+
+pub const DMABUF_MAX_BYTES: u64 = 67108864
+pub const DEFAULT_OUTPUT_W: u32 = 412
+pub const DEFAULT_OUTPUT_H: u32 = 915
+pub const DEFAULT_OUTPUT_HZ: u32 = 120
+
+// Server-allocated object id range (Wayland wire spec).
+pub const SERVER_ID_START: u32 = 0xFF000000
+
+// Singleton display object id (always 1).
+pub const WL_DISPLAY_ID: u32 = 1
+
+// Advertised global registry names.
+pub const GLOBAL_WL_COMPOSITOR: u32 = 1
+pub const GLOBAL_WL_SHM: u32 = 2
+pub const GLOBAL_XDG_WM_BASE: u32 = 3
+pub const GLOBAL_WL_SEAT: u32 = 4
+pub const GLOBAL_LINUX_DMABUF: u32 = 5
+pub const GLOBAL_WL_OUTPUT: u32 = 6
+pub const GLOBAL_WL_SUBCOMPOSITOR: u32 = 7
+pub const GLOBAL_WL_DATA_DEVICE_MANAGER: u32 = 8
+pub const GLOBAL_WP_VIEWPORTER: u32 = 9
+
+// Advertised global versions.
+pub const VER_WL_COMPOSITOR: u32 = 5
+pub const VER_WL_SHM: u32 = 1
+pub const VER_XDG_WM_BASE: u32 = 4
+pub const VER_WL_SEAT: u32 = 7
+pub const VER_LINUX_DMABUF: u32 = 3
+pub const VER_WL_OUTPUT: u32 = 3
+pub const VER_WL_SUBCOMPOSITOR: u32 = 1
+pub const VER_WL_DATA_DEVICE_MANAGER: u32 = 3
+pub const VER_WP_VIEWPORTER: u32 = 1
+
+// Interface names.
+pub const IFACE_WL_COMPOSITOR: str = "wl_compositor"
+pub const IFACE_WL_SHM: str = "wl_shm"
+pub const IFACE_XDG_WM_BASE: str = "xdg_wm_base"
+pub const IFACE_WL_SEAT: str = "wl_seat"
+pub const IFACE_LINUX_DMABUF: str = "zwp_linux_dmabuf_v1"
+pub const IFACE_WL_OUTPUT: str = "wl_output"
+pub const IFACE_WL_SUBCOMPOSITOR: str = "wl_subcompositor"
+pub const IFACE_WL_DATA_DEVICE_MANAGER: str = "wl_data_device_manager"
+pub const IFACE_WP_VIEWPORTER: str = "wp_viewporter"
+
+// wl_display opcodes.
+pub const WL_DISPLAY_REQ_SYNC: u16 = 0
+pub const WL_DISPLAY_REQ_GET_REGISTRY: u16 = 1
+pub const WL_DISPLAY_EVT_ERROR: u16 = 0
+pub const WL_DISPLAY_EVT_DELETE_ID: u16 = 1
+
+// wl_registry opcodes.
+pub const WL_REGISTRY_REQ_BIND: u16 = 0
+pub const WL_REGISTRY_EVT_GLOBAL: u16 = 0
+pub const WL_REGISTRY_EVT_GLOBAL_REMOVE: u16 = 1
+
+// wl_callback opcodes.
+pub const WL_CALLBACK_EVT_DONE: u16 = 0
+
+// wl_compositor opcodes.
+pub const WL_COMPOSITOR_REQ_CREATE_SURFACE: u16 = 0
+pub const WL_COMPOSITOR_REQ_CREATE_REGION: u16 = 1
+
+// wl_shm opcodes & formats.
+pub const WL_SHM_REQ_CREATE_POOL: u16 = 0
+pub const WL_SHM_EVT_FORMAT: u16 = 0
+pub const WL_SHM_FORMAT_ARGB8888: u32 = 0
+pub const WL_SHM_FORMAT_XRGB8888: u32 = 1
+pub const WL_SHM_FORMAT_ABGR8888: u32 = 0x34324241
+pub const WL_SHM_FORMAT_XBGR8888: u32 = 0x34324258
+
+// wl_shm_pool opcodes.
+pub const WL_SHM_POOL_REQ_CREATE_BUFFER: u16 = 0
+pub const WL_SHM_POOL_REQ_DESTROY: u16 = 1
+pub const WL_SHM_POOL_REQ_RESIZE: u16 = 2
+
+// wl_buffer opcodes.
+pub const WL_BUFFER_REQ_DESTROY: u16 = 0
+pub const WL_BUFFER_EVT_RELEASE: u16 = 0
+
+// wl_surface opcodes.
+pub const WL_SURFACE_REQ_DESTROY: u16 = 0
+pub const WL_SURFACE_REQ_ATTACH: u16 = 1
+pub const WL_SURFACE_REQ_DAMAGE: u16 = 2
+pub const WL_SURFACE_REQ_FRAME: u16 = 3
+pub const WL_SURFACE_REQ_SET_OPAQUE_REGION: u16 = 4
+pub const WL_SURFACE_REQ_SET_INPUT_REGION: u16 = 5
+pub const WL_SURFACE_REQ_COMMIT: u16 = 6
+pub const WL_SURFACE_REQ_SET_BUFFER_SCALE: u16 = 8
+pub const WL_SURFACE_REQ_DAMAGE_BUFFER: u16 = 9
+
+// wl_output opcodes.
+pub const WL_OUTPUT_EVT_GEOMETRY: u16 = 0
+pub const WL_OUTPUT_EVT_MODE: u16 = 1
+pub const WL_OUTPUT_EVT_DONE: u16 = 2
+pub const WL_OUTPUT_EVT_SCALE: u16 = 3
+pub const WL_OUTPUT_MODE_CURRENT: u32 = 1
+pub const WL_OUTPUT_MODE_PREFERRED: u32 = 2
+
+// wl_subcompositor / wl_subsurface opcodes.
+pub const WL_SUBCOMPOSITOR_REQ_DESTROY: u16 = 0
+pub const WL_SUBCOMPOSITOR_REQ_GET_SUBSURFACE: u16 = 1
+pub const WL_SUBSURFACE_REQ_DESTROY: u16 = 0
+
+// wl_data_device_manager / wl_data_source / wl_data_device opcodes.
+pub const WL_DATA_DEVICE_MANAGER_REQ_CREATE_DATA_SOURCE: u16 = 0
+pub const WL_DATA_DEVICE_MANAGER_REQ_GET_DATA_DEVICE: u16 = 1
+pub const WL_DATA_SOURCE_REQ_OFFER: u16 = 0
+pub const WL_DATA_SOURCE_REQ_DESTROY: u16 = 1
+pub const WL_DATA_SOURCE_REQ_SET_ACTIONS: u16 = 2
+pub const WL_DATA_SOURCE_EVT_TARGET: u16 = 0
+pub const WL_DATA_SOURCE_EVT_SEND: u16 = 1
+pub const WL_DATA_SOURCE_EVT_CANCELLED: u16 = 2
+pub const WL_DATA_DEVICE_REQ_START_DRAG: u16 = 0
+pub const WL_DATA_DEVICE_REQ_SET_SELECTION: u16 = 1
+pub const WL_DATA_DEVICE_REQ_RELEASE: u16 = 2
+pub const WL_DATA_DEVICE_EVT_DATA_OFFER: u16 = 0
+pub const WL_DATA_DEVICE_EVT_SELECTION: u16 = 5
+
+// wp_viewporter / wp_viewport opcodes.
+pub const WP_VIEWPORTER_REQ_DESTROY: u16 = 0
+pub const WP_VIEWPORTER_REQ_GET_VIEWPORT: u16 = 1
+pub const WP_VIEWPORT_REQ_DESTROY: u16 = 0
+pub const WP_VIEWPORT_REQ_SET_SOURCE: u16 = 1
+pub const WP_VIEWPORT_REQ_SET_DESTINATION: u16 = 2
+
+// zwp_linux_dmabuf_v1 opcodes & DRM fourcc formats.
+pub const ZWP_LINUX_DMABUF_REQ_DESTROY: u16 = 0
+pub const ZWP_LINUX_DMABUF_REQ_CREATE_PARAMS: u16 = 1
+pub const ZWP_LINUX_DMABUF_EVT_FORMAT: u16 = 0
+pub const ZWP_LINUX_DMABUF_EVT_MODIFIER: u16 = 1
+pub const ZWP_LINUX_BUFFER_PARAMS_REQ_DESTROY: u16 = 0
+pub const ZWP_LINUX_BUFFER_PARAMS_REQ_ADD: u16 = 1
+pub const ZWP_LINUX_BUFFER_PARAMS_REQ_CREATE: u16 = 2
+pub const ZWP_LINUX_BUFFER_PARAMS_REQ_CREATE_IMMED: u16 = 3
+pub const ZWP_LINUX_BUFFER_PARAMS_EVT_CREATED: u16 = 0
+pub const ZWP_LINUX_BUFFER_PARAMS_EVT_FAILED: u16 = 1
+pub const DRM_FORMAT_ARGB8888: u32 = 0x34325241
+pub const DRM_FORMAT_XRGB8888: u32 = 0x34325258
+pub const DRM_FORMAT_ABGR8888: u32 = 0x34324241
+pub const DRM_FORMAT_XBGR8888: u32 = 0x34324258
+
+// xdg_wm_base opcodes.
+pub const XDG_WM_BASE_REQ_DESTROY: u16 = 0
+pub const XDG_WM_BASE_REQ_GET_XDG_SURFACE: u16 = 2
+pub const XDG_WM_BASE_REQ_PONG: u16 = 3
+pub const XDG_WM_BASE_EVT_PING: u16 = 0
+
+// xdg_surface opcodes.
+pub const XDG_SURFACE_REQ_DESTROY: u16 = 0
+pub const XDG_SURFACE_REQ_GET_TOPLEVEL: u16 = 1
+pub const XDG_SURFACE_REQ_SET_WINDOW_GEOMETRY: u16 = 3
+pub const XDG_SURFACE_REQ_ACK_CONFIGURE: u16 = 4
+pub const XDG_SURFACE_EVT_CONFIGURE: u16 = 0
+
+// xdg_toplevel opcodes.
+pub const XDG_TOPLEVEL_REQ_DESTROY: u16 = 0
+pub const XDG_TOPLEVEL_REQ_SET_TITLE: u16 = 2
+pub const XDG_TOPLEVEL_REQ_SET_APP_ID: u16 = 3
+pub const XDG_TOPLEVEL_REQ_SET_MAX_SIZE: u16 = 7
+pub const XDG_TOPLEVEL_REQ_SET_MIN_SIZE: u16 = 8
+pub const XDG_TOPLEVEL_EVT_CONFIGURE: u16 = 0
+pub const XDG_TOPLEVEL_EVT_CLOSE: u16 = 1
+
+// wl_seat opcodes & capability bits.
+pub const WL_SEAT_REQ_GET_POINTER: u16 = 0
+pub const WL_SEAT_REQ_GET_KEYBOARD: u16 = 1
+pub const WL_SEAT_REQ_GET_TOUCH: u16 = 2
+pub const WL_SEAT_EVT_CAPABILITIES: u16 = 0
+pub const WL_SEAT_EVT_NAME: u16 = 1
+pub const WL_SEAT_CAP_POINTER: u32 = 1
+pub const WL_SEAT_CAP_KEYBOARD: u32 = 2
+pub const WL_SEAT_CAP_TOUCH: u32 = 4
+pub const WL_SEAT_CAP_ALL: u32 = 7
+pub const WL_SEAT_DEFAULT_NAME: str = "droid-seat0"
+
+// wl_touch opcodes.
+pub const WL_TOUCH_EVT_DOWN: u16 = 0
+pub const WL_TOUCH_EVT_UP: u16 = 1
+pub const WL_TOUCH_EVT_MOTION: u16 = 2
+pub const WL_TOUCH_EVT_FRAME: u16 = 3
+
+// wl_pointer opcodes.
+pub const WL_POINTER_EVT_ENTER: u16 = 0
+pub const WL_POINTER_EVT_LEAVE: u16 = 1
+pub const WL_POINTER_EVT_MOTION: u16 = 2
+pub const WL_POINTER_EVT_BUTTON: u16 = 3
+pub const WL_POINTER_EVT_FRAME: u16 = 5
+
+// wl_keyboard opcodes & keymap format.
+pub const WL_KEYBOARD_EVT_KEYMAP: u16 = 0
+pub const WL_KEYBOARD_EVT_KEY: u16 = 3
+pub const WL_KEYBOARD_EVT_REPEAT_INFO: u16 = 5
+pub const WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1: u32 = 1
+
+// Safety bounds for wl_shm buffers.
+pub const MAX_SURFACE_DIM: u32 = 4096
+
+@derive(Copy, Eq)
+pub enum ObjectKind {
+    Display
+    Registry
+    Callback
+    Compositor
+    Region
+    Shm
+    ShmPool
+    Buffer
+    Surface
+    XdgWmBase
+    XdgSurface
+    XdgToplevel
+    Seat
+    Pointer
+    Keyboard
+    Touch
+    Dmabuf
+    DmabufParams
+    Output
+    Subcompositor
+    Subsurface
+    DataDeviceManager
+    DataSource
+    DataDevice
+    Viewporter
+    Viewport
+}
+
+// Strict overflow-safe bounds check for wl_shm_pool.create_buffer.
+pub fn validate_shm_buffer_bounds(
+    offset: i32,
+    width: i32,
+    height: i32,
+    stride: i32,
+    format: u32,
+    pool_size: u64
+) fails { WireError } {
+    if (format != WL_SHM_FORMAT_ARGB8888 && format != WL_SHM_FORMAT_XRGB8888 && format != WL_SHM_FORMAT_ABGR8888 && format != WL_SHM_FORMAT_XBGR8888) {
+        fail .Protocol("invalid shm format")
+    }
+    if (offset < 0 || width <= 0 || height <= 0 || stride <= 0) {
+        fail .BoundsExceeded
+    }
+    if (width > MAX_SURFACE_DIM.to_i32() || height > MAX_SURFACE_DIM.to_i32()) {
+        fail .BoundsExceeded
+    }
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let s64 = stride.to_u64()
+    let o64 = offset.to_u64()
+    let min_stride = w64 * 4
+    if (s64 < min_stride) {
+        fail .BoundsExceeded
+    }
+    if (o64 > pool_size) {
+        fail .BoundsExceeded
+    }
+    let avail = pool_size - o64
+    // Check s64 * h64 <= avail without overflowing u64.
+    if (h64 > avail / s64) {
+        fail .BoundsExceeded
+    }
+}
+
+// Strict wp_viewport.set_destination validation:
+// (-1, -1) unsets destination; otherwise both width and height must be in [1, MAX_SURFACE_DIM].
+pub fn validate_viewport_dest(w: i32, h: i32) -> bool {
+    if (w == -1 && h == -1) {
+        return true
+    }
+    if (w <= 0 || h <= 0) {
+        return false
+    }
+    if (w > MAX_SURFACE_DIM.to_i32() || h > MAX_SURFACE_DIM.to_i32()) {
+        return false
+    }
+    true
+}
+
+// Convert Wayland ARGB8888/XRGB8888 (little-endian BGRA) or ABGR8888/XBGR8888 (little-endian RGBA) to RGBA8.
+pub fn bgra_to_rgba(src: [u8], format: u32) -> Vec<u8> {
+    let n = src.len()
+    let out = Vec.with_capacity(n)
+    let is_rgba_order = (format == WL_SHM_FORMAT_ABGR8888 || format == WL_SHM_FORMAT_XBGR8888)
+    let is_opaque = (format == WL_SHM_FORMAT_XRGB8888 || format == WL_SHM_FORMAT_XBGR8888)
+    let i: u64 = 0
+    while (i + 3 < n) {
+        let r = if (is_rgba_order) { src[i] } else { src[i + 2] }
+        let g = src[i + 1]
+        let b = if (is_rgba_order) { src[i + 2] } else { src[i] }
+        let a = if (is_opaque) { 255 } else { src[i + 3] }
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(a)
+        i += 4
+    }
+    out
+}
+
+// Convert RGBA8 bytes to Wayland ARGB8888 (little-endian BGRA bytes).
+pub fn rgba_to_bgra(src: [u8]) -> Vec<u8> {
+    let n = src.len()
+    let out = Vec.with_capacity(n)
+    let i: u64 = 0
+    while (i + 3 < n) {
+        let r = src[i]
+        let g = src[i + 1]
+        let b = src[i + 2]
+        let a = src[i + 3]
+        out.push(b)
+        out.push(g)
+        out.push(r)
+        out.push(a)
+        i += 4
+    }
+    out
+}
+
+// Pack tightly-packed RGBA rows from a strided ARGB/XRGB/ABGR/XBGR buffer.
+pub fn decode_strided_bgra_to_rgba(
+    src: [u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: u32
+) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let st = stride.to_u64()
+    let row_bytes = w * 4
+    let is_rgba_order = (format == WL_SHM_FORMAT_ABGR8888 || format == WL_SHM_FORMAT_XBGR8888)
+    let is_opaque = (format == WL_SHM_FORMAT_XRGB8888 || format == WL_SHM_FORMAT_XBGR8888)
+    let out = Vec.with_capacity(row_bytes * h)
+    for y in 0..h {
+        let row_off = y * st
+        for x in 0..w {
+            let p = row_off + x * 4
+            if (p + 3 < src.len()) {
+                let r = if (is_rgba_order) { src[p] } else { src[p + 2] }
+                let g = src[p + 1]
+                let b = if (is_rgba_order) { src[p + 2] } else { src[p] }
+                let a = if (is_opaque) { 255 } else { src[p + 3] }
+                out.push(r)
+                out.push(g)
+                out.push(b)
+                out.push(a)
+            } else {
+                out.push(0)
+                out.push(0)
+                out.push(0)
+                out.push(255)
+            }
+        }
+    }
+    out
+}

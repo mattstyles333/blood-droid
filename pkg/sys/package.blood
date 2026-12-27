@@ -1,0 +1,11 @@
+/// `droid_sys`: thin Linux syscall shim (`bd_*`) and swappable `Sys` service (`Live` + `Fake`).
+Package {
+    name: "droid_sys"
+    ffi: Ffi {
+        symbols: ["bd_*"]
+        linux: Link {
+            c_sources: ["c/sys_linux.c"]
+            c_flags: ["-Wall", "-Wextra", "-Werror", "-O2", "-D_GNU_SOURCE"]
+        }
+    }
+}

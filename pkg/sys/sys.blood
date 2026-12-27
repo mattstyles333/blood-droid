@@ -1,0 +1,503 @@
+// `droid_sys`: core error/value types, `BdC` FFI service, and `Sys` service (`Sys.Live`).
+namespace droid_sys
+
+@derive(Copy)
+pub enum SysError {
+    Io(i32)
+    Again
+    Closed
+    Invalid
+    Denied
+    Unsupported
+}
+
+pub struct RecvMsg {
+    pub bytes: Vec<u8>
+    pub fds: Vec<i32>
+}
+
+@derive(Copy)
+pub struct HostCaps {
+    pub binderfs_ok: bool
+    pub cgroup_v2_ok: bool
+    pub userns_ok: bool
+    pub memfd_ok: bool
+    pub binder_protocol: u32
+}
+
+@derive(Copy)
+pub struct ShmBuf {
+    pub fd: i32
+    pub size: u64
+}
+
+pub struct NsSpec {
+    pub rootfs: str
+    pub binder_dir: str
+    pub runtime_dir: str
+    pub cgroup_path: str
+}
+
+pub extern service BdC {
+    fn stub_ok() -> i32 = "bd_stub_ok"
+    fn mono_ns() -> u64 = "bd_mono_ns"
+    fn monotonic_ms() -> u64 = "bd_monotonic_ms"
+    fn sleep_ms(ms: u64) = "bd_sleep_ms"
+    fn unix_listen(path: std.ffi.CStr) -> i32 = "bd_unix_listen"
+    fn unix_connect(path: std.ffi.CStr) -> i32 = "bd_unix_connect"
+    fn unix_accept_nb(listen_fd: i32) -> i32 = "bd_unix_accept_nb"
+    fn unix_send_fds(fd: i32, @ptr data: [u8], len: u64, @ptr fds: [i32], nfds: u32) -> i64 = "bd_unix_send_fds"
+    fn unix_recv_fds(fd: i32, @ptr mut buf: [u8], cap: u64, @ptr mut fds_out: [i32], max_fds: u32, mut nfds_out: u32) -> i64 = "bd_unix_recv_fds"
+    fn memfd_create(name: std.ffi.CStr, size: u64) -> i32 = "bd_memfd_create"
+    fn shm_read(fd: i32, offset: u64, @ptr mut dst: [u8], len: u64) -> i64 = "bd_shm_read"
+    fn shm_write(fd: i32, offset: u64, @ptr src: [u8], len: u64) -> i64 = "bd_shm_write"
+    fn dmabuf_read(fd: i32, offset: u64, @ptr mut dst: [u8], len: u64) -> i64 = "bd_dmabuf_read"
+    fn shm_read_rgba(fd: i32, offset: u64, stride: u32, width: u32, height: u32, format: u32, @ptr mut dst: [u8], dst_cap: u64) -> i64 = "bd_shm_read_rgba"
+    fn dmabuf_read_rgba(fd: i32, offset: u64, stride: u32, width: u32, height: u32, format: u32, @ptr mut dst: [u8], dst_cap: u64) -> i64 = "bd_dmabuf_read_rgba"
+    fn regular_file_size(path: std.ffi.CStr, max_bytes: u64) -> i64 = "bd_regular_file_size"
+    fn read_regular_file(path: std.ffi.CStr, max_bytes: u64, @ptr mut out_buf: [u8], out_cap: u64) -> i64 = "bd_read_regular_file"
+    fn unlink_quiet(path: std.ffi.CStr) -> i32 = "bd_unlink_quiet"
+    fn close(fd: i32) -> i32 = "bd_close"
+    fn set_nonblock(fd: i32) -> i32 = "bd_set_nonblock"
+    fn poll_readable(fd: i32, timeout_ms: i32) -> i32 = "bd_poll_readable"
+    fn poll_any(@ptr fds: [i32], n: u32, timeout_ms: i32) -> i32 = "bd_poll_any"
+    fn docker_ctl(container_id: std.ffi.CStr, action: i32) -> i32 = "bd_docker_ctl"
+    fn cgroup_create(path: std.ffi.CStr, memory_high_bytes: u64) -> i32 = "bd_cgroup_create"
+    fn cgroup_freeze(path: std.ffi.CStr, freeze: i32) -> i32 = "bd_cgroup_freeze"
+    fn cgroup_state(path: std.ffi.CStr) -> i32 = "bd_cgroup_state"
+    fn cgroup_kill(path: std.ffi.CStr) -> i32 = "bd_cgroup_kill"
+    fn spawn_container_ex(rootfs: std.ffi.CStr, hostname: std.ffi.CStr, cgroup_path: std.ffi.CStr, binder_dir: std.ffi.CStr, runtime_dir: std.ffi.CStr, init_path: std.ffi.CStr) -> i32 = "bd_spawn_container_ex"
+    fn pid_alive(pid: i32) -> i32 = "bd_pid_alive"
+    fn kill_pid(pid: i32, sig: i32) -> i32 = "bd_kill_pid"
+    fn probe_host_caps(mut out_flags: u32, mut out_uid: u32) -> i32 = "bd_probe_host_caps"
+}
+
+priv fn keep<T>(_v: T) {}
+
+/// Byte length of a tightly packed RGBA frame: at most 8192 per side and 64 MiB in total.
+fn rgba_len(width: u32, height: u32) -> u64 fails { SysError } {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        fail .Invalid
+    }
+    let need = width.to_u64() * 4 * height.to_u64()
+    if need > 67108864 {
+        fail .Invalid
+    }
+    need
+}
+
+priv fn strip_trailing_slashes(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == 47 {
+        end -= 1
+    }
+    p[0..end]
+}
+
+priv fn map_errno(neg_errno: i32) -> SysError {
+    let e = if neg_errno < 0 { -neg_errno } else { neg_errno }
+    match e {
+        1 => .Denied
+        13 => .Denied
+        11 => .Again
+        38 => .Unsupported
+        95 => .Unsupported
+        22 => .Invalid
+        36 => .Invalid
+        9 => .Invalid
+        32 => .Closed
+        104 => .Closed
+        _ => .Io(e)
+    }
+}
+
+priv fn map_errno64(neg_errno: i64) -> SysError {
+    let e = if neg_errno < 0 { -neg_errno } else { neg_errno }
+    map_errno(e.to_i32())
+}
+
+pub service Sys {
+    fn mono_ns() -> u64
+    fn now_ms() -> u64
+    fn sleep_ms(ms: u64)
+    fn probe_host_caps() -> HostCaps fails { SysError }
+    fn unix_listen(path: str) -> i32 fails { SysError }
+    fn unix_connect(path: str) -> i32 fails { SysError }
+    fn unix_accept(listen_fd: i32) -> Option<i32> fails { SysError }
+    fn send_fds(fd: i32, data: [u8], fds: [i32]) -> u64 fails { SysError }
+    fn recv_fds(fd: i32, max_bytes: u64, max_fds: u32) -> RecvMsg fails { SysError }
+    fn memfd_create(name: str, size: u64) -> ShmBuf fails { SysError }
+    fn shm_read(fd: i32, offset: u64, len: u64) -> Vec<u8> fails { SysError }
+    fn shm_write(fd: i32, offset: u64, src: [u8]) -> u64 fails { SysError }
+    fn dmabuf_read(fd: i32, offset: u64, len: u64) -> Vec<u8> fails { SysError }
+    /// Reads a strided ARGB/XRGB/ABGR/XBGR frame as tightly packed RGBA, returned in `dst`.
+    /// `dst` is reused without allocating when its length already matches the frame.
+    fn shm_read_rgba_into(fd: i32, offset: u64, stride: u32, width: u32, height: u32, format: u32, move dst: Vec<u8>) -> Vec<u8> fails { SysError }
+    /// As `shm_read_rgba_into`, inside a dma-buf read sync.
+    fn dmabuf_read_rgba_into(fd: i32, offset: u64, stride: u32, width: u32, height: u32, format: u32, move dst: Vec<u8>) -> Vec<u8> fails { SysError }
+    fn read_regular_file(path: str, max_bytes: u64) -> Vec<u8> fails { SysError }
+    fn unlink_file(path: str) fails { SysError }
+    fn close_fd(fd: i32) fails { SysError }
+    fn set_nonblock(fd: i32) fails { SysError }
+    fn poll_readable(fd: i32, timeout_ms: i32) -> bool fails { SysError }
+    /// Waits until any of at most 64 fds is readable, hung up or errored; negative fds are skipped.
+    fn poll_any(fds: [i32], timeout_ms: i32) -> bool fails { SysError }
+    /// Actions: 0 pause, 1 unpause, 2 stop (`rm -f`), 3 running (returns 1, or 0 if stopped or absent).
+    /// Actions 0..2 return 0 on success. 4 state: 0 stopped or absent, 1 running, 2 paused.
+    /// 3 and 4 fail when the daemon cannot be reached.
+    fn docker_ctl(container_id: str, action: i32) -> i32 fails { SysError }
+    fn cgroup_create(path: str, memory_high_bytes: u64) fails { SysError }
+    fn cgroup_freeze(path: str, freeze: bool) fails { SysError }
+    fn cgroup_state(path: str) -> i32 fails { SysError }
+    fn cgroup_kill(path: str) fails { SysError }
+    fn spawn_container(spec: NsSpec) -> i32 fails { SysError }
+    fn pid_alive(pid: i32) -> bool
+    fn kill_pid(pid: i32, sig: i32) fails { SysError }
+}
+
+pub layer Sys.Live: Sys needs { BdC } {
+    fn mono_ns() -> u64 {
+        BdC.mono_ns()
+    }
+
+    fn now_ms() -> u64 {
+        BdC.monotonic_ms()
+    }
+
+    fn sleep_ms(ms: u64) {
+        BdC.sleep_ms(ms)
+    }
+
+    fn probe_host_caps() -> HostCaps fails { SysError } {
+        let flags: u32 = 0
+        let uid: u32 = 0
+        let rc = BdC.probe_host_caps(mut flags, mut uid)
+        if rc < 0 {
+            fail map_errno(rc)
+        }
+        let _ = uid
+        HostCaps {
+            binderfs_ok: (flags & 1) != 0,
+            cgroup_v2_ok: (flags & 4) != 0,
+            userns_ok: (flags & 16) != 0,
+            memfd_ok: true,
+            binder_protocol: if (flags & 1) != 0 { 8 } else { 0 },
+        }
+    }
+
+    fn unix_listen(path: str) -> i32 fails { SysError } {
+        provide { std.mem.Arena } {
+            let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail .Invalid }
+            let rc = BdC.unix_listen(cpath)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+            rc
+        }
+    }
+
+    fn unix_connect(path: str) -> i32 fails { SysError } {
+        provide { std.mem.Arena } {
+            let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail .Invalid }
+            let rc = BdC.unix_connect(cpath)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+            rc
+        }
+    }
+
+    fn unix_accept(listen_fd: i32) -> Option<i32> fails { SysError } {
+        let rc = BdC.unix_accept_nb(listen_fd)
+        if rc == -2 {
+            return .None
+        }
+        if rc < 0 {
+            fail map_errno(rc)
+        }
+        .Some(rc)
+    }
+
+    fn send_fds(fd: i32, data: [u8], fds: [i32]) -> u64 fails { SysError } {
+        let nfds = fds.len().to_u32()
+        let rc = BdC.unix_send_fds(fd, data, data.len(), fds, nfds)
+        defer keep(data)
+        defer keep(fds)
+        if rc < 0 {
+            fail map_errno64(rc)
+        }
+        rc.to_u64()
+    }
+
+    fn recv_fds(fd: i32, max_bytes: u64, max_fds: u32) -> RecvMsg fails { SysError } {
+        if max_bytes > 1048576 {
+            fail .Invalid
+        }
+        let buf = std.Vec.zeroed_u8(max_bytes)
+        let fds_buf: Vec<i32> = Vec.with_capacity(max_fds.to_u64())
+        for _i in 0..max_fds.to_u64() {
+            fds_buf.push(-1)
+        }
+        let nfds_out: u32 = 0
+        let rc = BdC.unix_recv_fds(
+            fd,
+            mut buf.items.slice_mut(0, max_bytes),
+            max_bytes,
+            mut fds_buf.items.slice_mut(0, max_fds.to_u64()),
+            max_fds,
+            mut nfds_out,
+        )
+        if rc == -2 {
+            return RecvMsg { bytes: [], fds: [] }
+        }
+        if rc == 0 && max_bytes > 0 {
+            fail .Closed
+        }
+        if rc < 0 {
+            fail map_errno64(rc)
+        }
+        let nbytes = rc.to_u64()
+        let nfds = nfds_out.to_u64()
+        buf.truncate(nbytes)
+        fds_buf.truncate(nfds)
+        RecvMsg {
+            bytes: buf,
+            fds: fds_buf,
+        }
+    }
+
+    fn memfd_create(name: str, size: u64) -> ShmBuf fails { SysError } {
+        provide { std.mem.Arena } {
+            let cname = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail .Invalid }
+            let fd = BdC.memfd_create(cname, size)
+            if fd < 0 {
+                fail map_errno(fd)
+            }
+            ShmBuf { fd: fd, size: size }
+        }
+    }
+
+    fn shm_read(fd: i32, offset: u64, len: u64) -> Vec<u8> fails { SysError } {
+        if len > 67108864 {
+            fail .Invalid
+        }
+        let dst = std.Vec.zeroed_u8(len)
+        let rc = BdC.shm_read(fd, offset, mut dst.items.slice_mut(0, len), len)
+        if rc < 0 {
+            fail map_errno64(rc)
+        }
+        dst.truncate(rc.to_u64())
+        dst
+    }
+
+    fn shm_write(fd: i32, offset: u64, src: [u8]) -> u64 fails { SysError } {
+        let rc = BdC.shm_write(fd, offset, src, src.len())
+        defer keep(src)
+        if rc < 0 {
+            fail map_errno64(rc)
+        }
+        rc.to_u64()
+    }
+
+    fn dmabuf_read(fd: i32, offset: u64, len: u64) -> Vec<u8> fails { SysError } {
+        if len > 67108864 {
+            fail .Invalid
+        }
+        let dst = std.Vec.zeroed_u8(len)
+        let rc = BdC.dmabuf_read(fd, offset, mut dst.items.slice_mut(0, len), len)
+        if rc < 0 {
+            fail map_errno64(rc)
+        }
+        dst.truncate(rc.to_u64())
+        dst
+    }
+
+    fn shm_read_rgba_into(fd: i32, offset: u64, stride: u32, width: u32, height: u32, format: u32, move dst: Vec<u8>) -> Vec<u8> fails { SysError } {
+        let need = rgba_len(width, height)?
+        let out = dst
+        if out.len() != need {
+            std.Vec.resize_u8(mut out, need, 0)
+        }
+        let rc = BdC.shm_read_rgba(fd, offset, stride, width, height, format, mut out.items.slice_mut(0, need), need)
+        if rc < 0 {
+            fail map_errno64(rc)
+        }
+        out
+    }
+
+    fn dmabuf_read_rgba_into(fd: i32, offset: u64, stride: u32, width: u32, height: u32, format: u32, move dst: Vec<u8>) -> Vec<u8> fails { SysError } {
+        let need = rgba_len(width, height)?
+        let out = dst
+        if out.len() != need {
+            std.Vec.resize_u8(mut out, need, 0)
+        }
+        let rc = BdC.dmabuf_read_rgba(fd, offset, stride, width, height, format, mut out.items.slice_mut(0, need), need)
+        if rc < 0 {
+            fail map_errno64(rc)
+        }
+        out
+    }
+
+    fn read_regular_file(path: str, max_bytes: u64) -> Vec<u8> fails { SysError } {
+        if max_bytes > 33554432 {
+            fail .Invalid
+        }
+        provide { std.mem.Arena } {
+            let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail .Invalid }
+            let size = BdC.regular_file_size(cpath, max_bytes)
+            if size < 0 {
+                fail map_errno64(size)
+            }
+            let len = size.to_u64()
+            if len == 0 {
+                return []
+            }
+            let buf = std.Vec.zeroed_u8(len)
+            let rc = BdC.read_regular_file(cpath, len, mut buf.items.slice_mut(0, len), len)
+            if rc < 0 {
+                fail map_errno64(rc)
+            }
+            buf.truncate(rc.to_u64())
+            buf
+        }
+    }
+
+    fn unlink_file(path: str) fails { SysError } {
+        provide { std.mem.Arena } {
+            let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail .Invalid }
+            let rc = BdC.unlink_quiet(cpath)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+    }
+
+    fn close_fd(fd: i32) fails { SysError } {
+        let rc = BdC.close(fd)
+        if rc < 0 {
+            fail map_errno(rc)
+        }
+    }
+
+    fn set_nonblock(fd: i32) fails { SysError } {
+        let rc = BdC.set_nonblock(fd)
+        if rc < 0 {
+            fail map_errno(rc)
+        }
+    }
+
+    fn poll_readable(fd: i32, timeout_ms: i32) -> bool fails { SysError } {
+        let rc = BdC.poll_readable(fd, timeout_ms)
+        if rc < 0 {
+            fail map_errno(rc)
+        }
+        rc != 0
+    }
+
+    fn poll_any(fds: [i32], timeout_ms: i32) -> bool fails { SysError } {
+        if fds.len() > 64 {
+            fail .Invalid
+        }
+        let rc = BdC.poll_any(fds, fds.len().to_u32(), timeout_ms)
+        defer keep(fds)
+        if rc < 0 {
+            fail map_errno(rc)
+        }
+        rc != 0
+    }
+
+    fn docker_ctl(container_id: str, action: i32) -> i32 fails { SysError } {
+        provide { std.mem.Arena } {
+            let cid = std.ffi.CStr.from_str(container_id) catch { std.Malformed { .. } => fail .Invalid }
+            let rc = BdC.docker_ctl(cid, action)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+            rc
+        }
+    }
+
+    fn cgroup_create(path: str, memory_high_bytes: u64) fails { SysError } {
+        provide { std.mem.Arena } {
+            let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail .Invalid }
+            let rc = BdC.cgroup_create(cpath, memory_high_bytes)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+    }
+
+    fn cgroup_freeze(path: str, freeze: bool) fails { SysError } {
+        provide { std.mem.Arena } {
+            let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail .Invalid }
+            let flag = if freeze { 1 } else { 0 }
+            let rc = BdC.cgroup_freeze(cpath, flag)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+    }
+
+    fn cgroup_state(path: str) -> i32 fails { SysError } {
+        provide { std.mem.Arena } {
+            let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail .Invalid }
+            let rc = BdC.cgroup_state(cpath)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+            rc
+        }
+    }
+
+    fn cgroup_kill(path: str) fails { SysError } {
+        provide { std.mem.Arena } {
+            let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail .Invalid }
+            let rc = BdC.cgroup_kill(cpath)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+    }
+
+    fn spawn_container(spec: NsSpec) -> i32 fails { SysError } {
+        let rt = strip_trailing_slashes(spec.runtime_dir)
+        let root = strip_trailing_slashes(spec.rootfs)
+        let run_dir = if rt == "" || rt == "/" || rt == "/tmp" || root == rt || root.starts_with("${rt}/") {
+            ""
+        } else {
+            spec.runtime_dir
+        }
+        provide { std.mem.Arena } {
+            let croot = std.ffi.CStr.from_str(spec.rootfs) catch { std.Malformed { .. } => fail .Invalid }
+            let chost = std.ffi.CStr.from_str("droid") catch { std.Malformed { .. } => fail .Invalid }
+            let ccg = std.ffi.CStr.from_str(spec.cgroup_path) catch { std.Malformed { .. } => fail .Invalid }
+            let cbinder = std.ffi.CStr.from_str(spec.binder_dir) catch { std.Malformed { .. } => fail .Invalid }
+            let crun = std.ffi.CStr.from_str(run_dir) catch { std.Malformed { .. } => fail .Invalid }
+            let cinit = std.ffi.CStr.from_str("/init") catch { std.Malformed { .. } => fail .Invalid }
+            let rc = BdC.spawn_container_ex(croot, chost, ccg, cbinder, crun, cinit)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+            rc
+        }
+    }
+
+    fn pid_alive(pid: i32) -> bool {
+        if pid <= 0 {
+            return false
+        }
+        BdC.pid_alive(pid) > 0
+    }
+
+    fn kill_pid(pid: i32, sig: i32) fails { SysError } {
+        if pid <= 0 || sig < 0 {
+            fail .Invalid
+        }
+        let rc = BdC.kill_pid(pid, sig)
+        if rc < 0 {
+            fail map_errno(rc)
+        }
+    }
+}
+
+pub bundle Live = { BdC, Sys.Live }

@@ -1,0 +1,2143 @@
+// `droid_wayland`: pure-Blood headless Wayland binary wire server.
+namespace droid_wayland
+
+@derive(Copy, Eq)
+priv struct ShmPoolState {
+    id: u32
+    fd: i32
+    size: u64
+    // Internal identity: the client may reuse the wire `id` once destroyed.
+    serial: u64
+    destroyed: bool
+    ref_count: u32
+}
+
+@derive(Copy, Eq)
+priv struct ShmBufferState {
+    id: u32
+    pool_serial: u64
+    offset: u32
+    width: u32
+    height: u32
+    stride: u32
+    format: u32
+    is_dmabuf: bool
+    dmabuf_fd: i32
+}
+
+@derive(Copy, Eq)
+priv struct DmabufParamsState {
+    id: u32
+    fd: i32
+    offset: u32
+    stride: u32
+    mod_hi: u32
+    mod_lo: u32
+    has_plane0: bool
+    used: bool
+}
+
+// A committed buffer and the fd that backed it at commit time. Destroyed fds are
+// only queued in `closed_fds`, so this stays readable until the client's next flush.
+@derive(Copy, Eq)
+priv struct CommittedBuffer {
+    buf: ShmBufferState
+    fd: i32
+}
+
+priv struct ServerSurfaceState {
+    id: u32
+    xdg_surface_id: u32
+    toplevel_id: u32
+    role: SurfaceRole
+    app_id: str
+    title: str
+    pending_buffer_id: u32
+    pending_attach: bool
+    current_buffer_id: u32
+    pending_frame_cbs: Vec<u32>
+    buffer_scale: i32
+    min_w: i32
+    min_h: i32
+    max_w: i32
+    max_h: i32
+    viewport_id: u32
+    viewport_w: i32
+    viewport_h: i32
+    configured: bool
+    commit_seq: u64
+}
+
+priv struct ServerClient {
+    id: u32
+    fd: i32
+    rx_buf: Vec<u8>
+    rx_fds: Vec<i32>
+    tx_buf: Vec<u8>
+    // Bytes at the front of `tx_buf` that were queued before the pending keymap.
+    // Everything behind them, key events included, goes out after it.
+    keymap_at: u64
+    closed_fds: Vec<i32>
+    committed_bufs: Vec<CommittedBuffer>
+    pending_keymap_kid: u32
+    objects: Map<u32, ObjectKind>
+    pools: Vec<ShmPoolState>
+    next_pool_serial: u64
+    buffers: Vec<ShmBufferState>
+    dmabuf_params: Vec<DmabufParamsState>
+    surfaces: Vec<ServerSurfaceState>
+    touch_id: u32
+    keyboard_id: u32
+    pointer_id: u32
+    next_server_id: u32
+    wm_base_id: u32
+    // Surface with input focus, and the surface each input object was told it entered.
+    focus_surface: u32
+    keyboard_entered: u32
+    pointer_entered: u32
+    // Commits of buffers over 1x1 not yet added to the server's count.
+    real_commits: u64
+    // A `wl_display.error` was queued: nothing more is dispatched; close after the flush.
+    fatal: bool
+    closed: bool
+}
+
+pub struct WaylandServer {
+    pub clipboard_allowed: bool
+    pub width: u32
+    pub height: u32
+    priv listen_fd: i32
+    priv next_client_id: u32
+    priv next_serial: u32
+    priv clients: Vec<ServerClient>
+    priv live_surfaces: Vec<SurfaceFrame>
+    // Next frame's pixels; swapped with the live frame only after a good read.
+    priv scratch: Vec<u8>
+    // Client whose commit is the live frame; 0 when there is none.
+    priv live_owner: u32
+    priv commit_seq: u64
+    priv last_ping_ms: u64
+}
+
+pub fn WaylandServer.new() -> WaylandServer {
+    WaylandServer {
+        clipboard_allowed: false
+        width: DEFAULT_OUTPUT_W
+        height: DEFAULT_OUTPUT_H
+        listen_fd: -1
+        next_client_id: 1
+        next_serial: 1
+        clients: []
+        live_surfaces: []
+        scratch: []
+        live_owner: 0
+        commit_seq: 0
+        last_ping_ms: 0
+    }
+}
+
+priv fn try_close_fd(fd: i32) needs { droid_sys.Sys } {
+    if (fd >= 0) {
+        let _ok = try {
+            droid_sys.Sys.close_fd(fd)?
+            true
+        } catch {
+            _ => false
+        }
+    }
+}
+
+priv fn send_raw_all_live(fd: i32, msg: [u8], fds: [i32]) -> bool needs { droid_sys.Sys } {
+    if (fd < 0) {
+        return false
+    }
+    let total = msg.len()
+    if (total == 0 && fds.is_empty()) {
+        return true
+    }
+    let sent: u64 = 0
+    let retries: u32 = 0
+    let empty_fds: Vec<i32> = []
+    while (sent < total || (sent == 0 && !fds.is_empty())) {
+        let chunk = msg[sent..total]
+        let pass_fds = if (sent == 0) { fds } else { empty_fds.view_of() }
+        let n_res: Result<u64, droid_sys.SysError> = try {
+            .Ok(droid_sys.Sys.send_fds(fd, chunk, pass_fds)?)
+        } catch {
+            e => { .Err(e) }
+        }
+        match (n_res) {
+            .Ok(n) => {
+                if (n == 0) {
+                    return false
+                }
+                sent += n
+                retries = 0
+            }
+            .Err(droid_sys.SysError.Again) => {
+                retries += 1
+                if (retries >= 64) {
+                    return false
+                }
+                droid_sys.Sys.sleep_ms(1)
+            }
+            .Err(_) => {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn send_raw_with_fd_live(fd: i32, msg: [u8], pass_fd: i32) -> bool needs { droid_sys.Sys } {
+    if (fd < 0 || pass_fd < 0) {
+        return false
+    }
+    let fds: Vec<i32> = [pass_fd]
+    send_raw_all_live(fd, msg, fds.view_of())
+}
+
+// Sends up to `limit` bytes, as many as the socket takes now; the rest waits for the next poll.
+priv fn flush_tx_buf_live(fd: i32, mut tx_buf: Vec<u8>, limit: u64) -> bool needs { droid_sys.Sys } {
+    if (fd < 0) {
+        return false
+    }
+    let total = std.num.min(tx_buf.len(), limit)
+    let sent: u64 = 0
+    let retries: u32 = 0
+    let alive = true
+    let empty_fds: Vec<i32> = []
+    while (sent < total) {
+        let chunk = tx_buf.view_of()[sent..total]
+        let n_res: Result<u64, droid_sys.SysError> = try {
+            .Ok(droid_sys.Sys.send_fds(fd, chunk, empty_fds.view_of())?)
+        } catch {
+            e => { .Err(e) }
+        }
+        match (n_res) {
+            .Ok(n) => {
+                if (n == 0) {
+                    alive = false
+                    break
+                }
+                sent += n
+                retries = 0
+            }
+            .Err(droid_sys.SysError.Again) => {
+                retries += 1
+                if (retries >= 4) {
+                    break
+                }
+                droid_sys.Sys.sleep_ms(1)
+            }
+            .Err(_) => {
+                alive = false
+                break
+            }
+        }
+    }
+    tx_buf.consume(sent)
+    alive
+}
+
+priv fn pop_rx_fd(mut c: ServerClient) -> i32 {
+    c.rx_fds.remove(0) catch { _ => -1 }
+}
+
+priv fn push_bytes(mut dst: Vec<u8>, src: [u8]) {
+    let at = dst.len()
+    let end = at + src.len()
+    // `grow_u8` doubles even when `end` already fits.
+    if (end > dst.cap()) {
+        dst.grow_u8(end)
+    }
+    std.Vec.resize_u8(mut dst, end, 0)
+    dst.copy_from_slice(at, src, 0, src.len())
+}
+
+priv fn emit_raw(mut c: ServerClient, msg: [u8]) {
+    push_bytes(mut c.tx_buf, msg)
+}
+
+priv fn send_output_info(mut c: ServerClient, out_id: u32, w: u32, h: u32, hz: u32) {
+    // wl_output.geometry (opcode 0)
+    let gbody = std.bytes.Bytes.new()
+    encode_i32(mut gbody, 0)
+    encode_i32(mut gbody, 0)
+    encode_i32(mut gbody, 68)
+    encode_i32(mut gbody, 150)
+    encode_i32(mut gbody, 0)
+    encode_string(mut gbody, "BloodDroid")
+    encode_string(mut gbody, "Mobile")
+    encode_i32(mut gbody, 0)
+    let gv = std.bytes.Bytes.into_vec(move gbody)
+    let _ok1 = try {
+        let pkt = finish_message(out_id, WL_OUTPUT_EVT_GEOMETRY, gv.view_of())?
+        emit_raw(mut c, pkt.view_of())
+        true
+    } catch { _ => false }
+
+    // wl_output.mode (opcode 1): current|preferred, w x h @ hz*1000 mHz
+    let mbody = std.bytes.Bytes.with_capacity(16)
+    encode_u32(mut mbody, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED)
+    encode_i32(mut mbody, w.to_i32())
+    encode_i32(mut mbody, h.to_i32())
+    encode_i32(mut mbody, (hz * 1000).to_i32())
+    let mv = std.bytes.Bytes.into_vec(move mbody)
+    let _ok2 = try {
+        let pkt = finish_message(out_id, WL_OUTPUT_EVT_MODE, mv.view_of())?
+        emit_raw(mut c, pkt.view_of())
+        true
+    } catch { _ => false }
+
+    // wl_output.scale (opcode 3): factor = 1
+    let sbody = std.bytes.Bytes.with_capacity(4)
+    encode_i32(mut sbody, 1)
+    let sv = std.bytes.Bytes.into_vec(move sbody)
+    let _ok3 = try {
+        let pkt = finish_message(out_id, WL_OUTPUT_EVT_SCALE, sv.view_of())?
+        emit_raw(mut c, pkt.view_of())
+        true
+    } catch { _ => false }
+
+    // wl_output.done (opcode 2)
+    let dpkt = build_empty_message(out_id, WL_OUTPUT_EVT_DONE)
+    emit_raw(mut c, dpkt.view_of())
+}
+
+priv fn send_dmabuf_formats(mut c: ServerClient, dmabuf_id: u32) {
+    let fmts: Vec<u32> = [DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR8888]
+    for i in 0..fmts.len() {
+        let fmt = fmts[i]
+        let fbody = std.bytes.Bytes.with_capacity(4)
+        encode_u32(mut fbody, fmt)
+        let fv = std.bytes.Bytes.into_vec(move fbody)
+        let _ok1 = try {
+            let pkt = finish_message(dmabuf_id, ZWP_LINUX_DMABUF_EVT_FORMAT, fv.view_of())?
+            emit_raw(mut c, pkt.view_of())
+            true
+        } catch { _ => false }
+
+        // zwp_linux_dmabuf_v1.modifier (opcode 1): format, mod_hi=0, mod_lo=0 (linear)
+        let mbody = std.bytes.Bytes.with_capacity(12)
+        encode_u32(mut mbody, fmt)
+        encode_u32(mut mbody, 0)
+        encode_u32(mut mbody, 0)
+        let mv = std.bytes.Bytes.into_vec(move mbody)
+        let _ok2 = try {
+            let pkt = finish_message(dmabuf_id, ZWP_LINUX_DMABUF_EVT_MODIFIER, mv.view_of())?
+            emit_raw(mut c, pkt.view_of())
+            true
+        } catch { _ => false }
+    }
+}
+
+priv fn send_keyboard_keymap_and_repeat(mut c: ServerClient, kid: u32) {
+    let keymap = "xkb_keymap { xkb_keycodes \"evdev\" { minimum = 8; maximum = 255; <ESC> = 9; }; xkb_types \"complete\" { }; xkb_compatibility \"complete\" { }; xkb_symbols \"pc\" { key <ESC> { [ Escape ] }; }; };\n"
+    let km_size = keymap.len() + 1
+    let kbody = std.bytes.Bytes.with_capacity(8)
+    encode_u32(mut kbody, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1)
+    encode_u32(mut kbody, km_size.to_u32())
+    let kv = std.bytes.Bytes.into_vec(move kbody)
+    let _ok1 = try {
+        let pkt = finish_message(kid, WL_KEYBOARD_EVT_KEYMAP, kv.view_of())?
+        emit_raw(mut c, pkt.view_of())
+        true
+    } catch { _ => false }
+
+    // wl_keyboard.repeat_info (opcode 5): rate=25, delay=400
+    let rbody = std.bytes.Bytes.with_capacity(8)
+    encode_i32(mut rbody, 25)
+    encode_i32(mut rbody, 400)
+    let rv = std.bytes.Bytes.into_vec(move rbody)
+    let _ok2 = try {
+        let pkt = finish_message(kid, WL_KEYBOARD_EVT_REPEAT_INFO, rv.view_of())?
+        emit_raw(mut c, pkt.view_of())
+        true
+    } catch { _ => false }
+}
+
+priv fn send_display_error(mut c: ServerClient, obj_id: u32, code: u32, msg: str) {
+    let body = std.bytes.Bytes.new()
+    encode_u32(mut body, obj_id)
+    encode_u32(mut body, code)
+    encode_string(mut body, msg)
+    let bv = std.bytes.Bytes.into_vec(move body)
+    let _ok = try {
+        let pkt = finish_message(WL_DISPLAY_ID, WL_DISPLAY_EVT_ERROR, bv.view_of())?
+        emit_raw(mut c, pkt.view_of())
+        true
+    } catch { _ => false }
+    c.fatal = true
+}
+
+priv fn send_ping(mut c: ServerClient, serial: u32) {
+    let body = std.bytes.Bytes.with_capacity(4)
+    encode_u32(mut body, serial)
+    let bv = std.bytes.Bytes.into_vec(move body)
+    let _ok = try {
+        let pkt = finish_message(c.wm_base_id, XDG_WM_BASE_EVT_PING, bv.view_of())?
+        emit_raw(mut c, pkt.view_of())
+        true
+    } catch { _ => false }
+}
+
+priv fn send_event(mut c: ServerClient, obj_id: u32, opcode: u16, args: [u32]) {
+    let body = std.bytes.Bytes.with_capacity(args.len() * 4)
+    for i in 0..args.len() {
+        encode_u32(mut body, args[i])
+    }
+    let bv = std.bytes.Bytes.into_vec(move body)
+    let _ok = try {
+        let pkt = finish_message(obj_id, opcode, bv.view_of())?
+        emit_raw(mut c, pkt.view_of())
+        true
+    } catch { _ => false }
+}
+
+// Brings the keyboard and pointer in line with `focus_surface`, sending leave then enter.
+priv fn sync_focus(mut c: ServerClient, mut next_serial: u32) {
+    let focus = c.focus_surface
+    if (c.keyboard_id != 0 && c.keyboard_entered != focus) {
+        if (c.keyboard_entered != 0 && find_surface_idx(c.surfaces.view_of(), c.keyboard_entered) is .Some(_)) {
+            // wl_keyboard.leave: serial, surface
+            let args: Vec<u32> = [next_serial, c.keyboard_entered]
+            send_event(mut c, c.keyboard_id, 2, args.view_of())
+            next_serial += 1
+        }
+        if (focus != 0) {
+            // wl_keyboard.enter: serial, surface, empty key array; then modifiers.
+            let args: Vec<u32> = [next_serial, focus, 0]
+            send_event(mut c, c.keyboard_id, 1, args.view_of())
+            let mods: Vec<u32> = [next_serial, 0, 0, 0, 0]
+            send_event(mut c, c.keyboard_id, 4, mods.view_of())
+            next_serial += 1
+        }
+        c.keyboard_entered = focus
+    }
+    if (c.pointer_id != 0 && c.pointer_entered != focus) {
+        let none: Vec<u32> = []
+        if (c.pointer_entered != 0 && find_surface_idx(c.surfaces.view_of(), c.pointer_entered) is .Some(_)) {
+            // wl_pointer.leave: serial, surface
+            let args: Vec<u32> = [next_serial, c.pointer_entered]
+            send_event(mut c, c.pointer_id, 1, args.view_of())
+            send_event(mut c, c.pointer_id, WL_POINTER_EVT_FRAME, none.view_of())
+            next_serial += 1
+        }
+        if (focus != 0) {
+            // wl_pointer.enter: serial, surface, x, y
+            let args: Vec<u32> = [next_serial, focus, 0, 0]
+            send_event(mut c, c.pointer_id, WL_POINTER_EVT_ENTER, args.view_of())
+            send_event(mut c, c.pointer_id, WL_POINTER_EVT_FRAME, none.view_of())
+            next_serial += 1
+        }
+        c.pointer_entered = focus
+    }
+}
+
+priv fn destroy_object(mut c: ServerClient, id: u32) {
+    let _r = c.objects.remove(id)
+    send_delete_id(mut c, id)
+}
+
+priv fn send_delete_id(mut c: ServerClient, id: u32) {
+    if (id >= SERVER_ID_START) {
+        return
+    }
+    let body = std.bytes.Bytes.with_capacity(4)
+    encode_u32(mut body, id)
+    let bv = std.bytes.Bytes.into_vec(move body)
+    let _ok = try {
+        let pkt = finish_message(WL_DISPLAY_ID, WL_DISPLAY_EVT_DELETE_ID, bv.view_of())?
+        emit_raw(mut c, pkt.view_of())
+        true
+    } catch { _ => false }
+}
+
+priv fn send_callback_done(mut c: ServerClient, cb_id: u32, data: u32) {
+    let body = std.bytes.Bytes.with_capacity(4)
+    encode_u32(mut body, data)
+    let bv = std.bytes.Bytes.into_vec(move body)
+    let _ok = try {
+        let pkt = finish_message(cb_id, WL_CALLBACK_EVT_DONE, bv.view_of())?
+        emit_raw(mut c, pkt.view_of())
+        true
+    } catch { _ => false }
+}
+
+priv fn send_registry_global(mut c: ServerClient, reg_id: u32, name: u32, iface: str, ver: u32) {
+    let body = std.bytes.Bytes.new()
+    encode_u32(mut body, name)
+    encode_string(mut body, iface)
+    encode_u32(mut body, ver)
+    let bv = std.bytes.Bytes.into_vec(move body)
+    let _ok = try {
+        let pkt = finish_message(reg_id, WL_REGISTRY_EVT_GLOBAL, bv.view_of())?
+        emit_raw(mut c, pkt.view_of())
+        true
+    } catch { _ => false }
+}
+
+priv fn send_shm_format(mut c: ServerClient, shm_id: u32, fmt: u32) {
+    let body = std.bytes.Bytes.with_capacity(4)
+    encode_u32(mut body, fmt)
+    let bv = std.bytes.Bytes.into_vec(move body)
+    let _ok = try {
+        let pkt = finish_message(shm_id, WL_SHM_EVT_FORMAT, bv.view_of())?
+        emit_raw(mut c, pkt.view_of())
+        true
+    } catch { _ => false }
+}
+
+priv fn send_seat_info(mut c: ServerClient, seat_id: u32) {
+    let cbody = std.bytes.Bytes.with_capacity(4)
+    encode_u32(mut cbody, WL_SEAT_CAP_ALL)
+    let cv = std.bytes.Bytes.into_vec(move cbody)
+    let _ok1 = try {
+        let pkt = finish_message(seat_id, WL_SEAT_EVT_CAPABILITIES, cv.view_of())?
+        emit_raw(mut c, pkt.view_of())
+        true
+    } catch { _ => false }
+    let nbody = std.bytes.Bytes.new()
+    encode_string(mut nbody, WL_SEAT_DEFAULT_NAME)
+    let nv = std.bytes.Bytes.into_vec(move nbody)
+    let _ok2 = try {
+        let pkt = finish_message(seat_id, WL_SEAT_EVT_NAME, nv.view_of())?
+        emit_raw(mut c, pkt.view_of())
+        true
+    } catch { _ => false }
+}
+
+priv fn send_buffer_release(mut c: ServerClient, buf_id: u32) {
+    let pkt = build_empty_message(buf_id, WL_BUFFER_EVT_RELEASE)
+    emit_raw(mut c, pkt.view_of())
+}
+
+priv fn send_data_source_cancelled(mut c: ServerClient, source_id: u32) {
+    let pkt = build_empty_message(source_id, WL_DATA_SOURCE_EVT_CANCELLED)
+    emit_raw(mut c, pkt.view_of())
+}
+
+priv fn send_dmabuf_params_created(mut c: ServerClient, params_id: u32, buf_id: u32) {
+    let body = std.bytes.Bytes.with_capacity(4)
+    encode_u32(mut body, buf_id)
+    let bv = std.bytes.Bytes.into_vec(move body)
+    let _ok = try {
+        let pkt = finish_message(params_id, ZWP_LINUX_BUFFER_PARAMS_EVT_CREATED, bv.view_of())?
+        emit_raw(mut c, pkt.view_of())
+        true
+    } catch { _ => false }
+}
+
+priv fn send_dmabuf_params_failed(mut c: ServerClient, params_id: u32) {
+    let pkt = build_empty_message(params_id, ZWP_LINUX_BUFFER_PARAMS_EVT_FAILED)
+    emit_raw(mut c, pkt.view_of())
+}
+
+priv fn validate_dmabuf_params(
+    width: i32,
+    height: i32,
+    format: u32,
+    offset: u32,
+    stride: u32,
+    mod_hi: u32,
+    mod_lo: u32
+) -> bool {
+    if (format != DRM_FORMAT_ARGB8888 && format != DRM_FORMAT_XRGB8888 && format != DRM_FORMAT_ABGR8888 && format != DRM_FORMAT_XBGR8888) {
+        return false
+    }
+    if (mod_hi != 0 || mod_lo != 0) {
+        return false
+    }
+    if (width <= 0 || height <= 0) {
+        return false
+    }
+    if (width > MAX_SURFACE_DIM.to_i32() || height > MAX_SURFACE_DIM.to_i32()) {
+        return false
+    }
+    let max_stride: u64 = MAX_SURFACE_DIM.to_u64() * 4 * 2
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let s64 = stride.to_u64()
+    let o64 = offset.to_u64()
+    if (s64 < w64 * 4 || s64 > max_stride) {
+        return false
+    }
+    if (h64 > std.u64.MAX / s64) {
+        return false
+    }
+    let total = s64 * h64
+    if (total > DMABUF_MAX_BYTES) {
+        return false
+    }
+    if (o64 > DMABUF_MAX_BYTES || o64 > std.u64.MAX - total) {
+        return false
+    }
+    true
+}
+
+priv fn send_xdg_configure(mut c: ServerClient, xdg_surface_id: u32, toplevel_id: u32, serial: u32) {
+    if (toplevel_id != 0) {
+        let tbody = std.bytes.Bytes.new()
+        encode_i32(mut tbody, 0)
+        encode_i32(mut tbody, 0)
+        let empty_states: Vec<u8> = []
+        encode_array(mut tbody, empty_states.view_of())
+        let tv = std.bytes.Bytes.into_vec(move tbody)
+        let _ok1 = try {
+            let pkt = finish_message(toplevel_id, XDG_TOPLEVEL_EVT_CONFIGURE, tv.view_of())?
+            emit_raw(mut c, pkt.view_of())
+            true
+        } catch { _ => false }
+    }
+    if (xdg_surface_id != 0) {
+        let sbody = std.bytes.Bytes.with_capacity(4)
+        encode_u32(mut sbody, serial)
+        let sv = std.bytes.Bytes.into_vec(move sbody)
+        let _ok2 = try {
+            let pkt = finish_message(xdg_surface_id, XDG_SURFACE_EVT_CONFIGURE, sv.view_of())?
+            emit_raw(mut c, pkt.view_of())
+            true
+        } catch { _ => false }
+    }
+}
+
+priv fn next_serial_val(mut s: WaylandServer) -> u32 {
+    let v = s.next_serial
+    s.next_serial += 1
+    v
+}
+
+priv fn new_server_client_fd(id: u32, fd: i32) -> ServerClient {
+    let objs = Map.new()
+    objs.insert(WL_DISPLAY_ID, ObjectKind.Display)
+    ServerClient {
+        id: id
+        fd: fd
+        rx_buf: []
+        rx_fds: []
+        tx_buf: []
+        keymap_at: 0
+        closed_fds: []
+        committed_bufs: []
+        pending_keymap_kid: 0
+        objects: objs
+        pools: []
+        next_pool_serial: 1
+        buffers: []
+        dmabuf_params: []
+        surfaces: []
+        touch_id: 0
+        keyboard_id: 0
+        pointer_id: 0
+        next_server_id: SERVER_ID_START
+        wm_base_id: 0
+        focus_surface: 0
+        keyboard_entered: 0
+        pointer_entered: 0
+        real_commits: 0
+        fatal: false
+        closed: false
+    }
+}
+
+priv fn new_server_client(id: u32) -> ServerClient {
+    new_server_client_fd(id, -1)
+}
+
+// Wire-ID lookup: destroyed pools are invisible, their ID may be reused.
+priv fn find_pool_idx(pools: [ShmPoolState], pool_id: u32) -> Option<u64> {
+    for i in 0..pools.len() {
+        if (pools[i].id == pool_id && !pools[i].destroyed) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_pool_by_serial(pools: [ShmPoolState], serial: u64) -> Option<u64> {
+    for i in 0..pools.len() {
+        if (pools[i].serial == serial) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_buffer_idx(buffers: [ShmBufferState], buf_id: u32) -> Option<u64> {
+    for i in 0..buffers.len() {
+        if (buffers[i].id == buf_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_dmabuf_params_idx(params: [DmabufParamsState], params_id: u32) -> Option<u64> {
+    for i in 0..params.len() {
+        if (params[i].id == params_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_surface_idx(surfaces: [ServerSurfaceState], surf_id: u32) -> Option<u64> {
+    for i in 0..surfaces.len() {
+        if (surfaces[i].id == surf_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_surface_by_xdg(surfaces: [ServerSurfaceState], xdg_id: u32) -> Option<u64> {
+    for i in 0..surfaces.len() {
+        if (surfaces[i].xdg_surface_id == xdg_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_surface_by_viewport(surfaces: [ServerSurfaceState], vp_id: u32) -> Option<u64> {
+    for i in 0..surfaces.len() {
+        if (surfaces[i].viewport_id == vp_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_surface_by_toplevel(surfaces: [ServerSurfaceState], tl_id: u32) -> Option<u64> {
+    for i in 0..surfaces.len() {
+        if (surfaces[i].toplevel_id == tl_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Queues the fd and drops the entry once a destroyed pool has no buffers left.
+priv fn reap_pool(mut c: ServerClient, pidx: u64) {
+    let pool = c.pools[pidx]
+    if (!pool.destroyed || pool.ref_count > 0) {
+        return
+    }
+    if (pool.fd >= 0) {
+        c.closed_fds.push(pool.fd)
+    }
+    let kept: Vec<ShmPoolState> = []
+    for i in 0..c.pools.len() {
+        if (c.pools[i].serial != pool.serial) {
+            kept.push(c.pools[i])
+        }
+    }
+    c.pools = kept
+}
+
+priv fn remove_buffer(mut buffers: Vec<ShmBufferState>, buf_id: u32) {
+    let kept: Vec<ShmBufferState> = []
+    for i in 0..buffers.len() {
+        if (buffers[i].id != buf_id) {
+            kept.push(buffers[i])
+        }
+    }
+    buffers = kept
+}
+
+priv fn remove_dmabuf_params(mut params: Vec<DmabufParamsState>, params_id: u32) {
+    let kept: Vec<DmabufParamsState> = []
+    for i in 0..params.len() {
+        if (params[i].id != params_id) {
+            kept.push(params[i])
+        }
+    }
+    params = kept
+}
+
+priv fn remove_surface_state(mut surfaces: Vec<ServerSurfaceState>, surf_id: u32) {
+    let kept: Vec<ServerSurfaceState> = []
+    for i in 0..surfaces.len() {
+        if (surfaces[i].id != surf_id) {
+            kept.push(surfaces[i].clone())
+        }
+    }
+    surfaces = kept
+}
+
+priv fn dispatch_message(
+    mut c: ServerClient,
+    mut next_serial: u32,
+    clipboard_allowed: bool,
+    out_w: u32,
+    out_h: u32,
+    hdr: WireHeader,
+    payload: [u8]
+) {
+    let kind_opt = c.objects.lookup(hdr.object_id)
+    let .Some(kind) = kind_opt else {
+        send_display_error(mut c, hdr.object_id, 0, "unknown object")
+        return
+    }
+    let pos: u64 = 0
+    let limit = payload.len()
+    match (kind) {
+        .Display => {
+            if (hdr.opcode == WL_DISPLAY_REQ_SYNC) {
+                let cb_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                send_callback_done(mut c, cb_id, next_serial)
+                next_serial += 1
+                send_delete_id(mut c, cb_id)
+            } else if (hdr.opcode == WL_DISPLAY_REQ_GET_REGISTRY) {
+                let reg_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                c.objects.insert(reg_id, ObjectKind.Registry)
+                send_registry_global(mut c, reg_id, GLOBAL_WL_COMPOSITOR, IFACE_WL_COMPOSITOR, VER_WL_COMPOSITOR)
+                send_registry_global(mut c, reg_id, GLOBAL_WL_SHM, IFACE_WL_SHM, VER_WL_SHM)
+                send_registry_global(mut c, reg_id, GLOBAL_XDG_WM_BASE, IFACE_XDG_WM_BASE, VER_XDG_WM_BASE)
+                send_registry_global(mut c, reg_id, GLOBAL_WL_SEAT, IFACE_WL_SEAT, VER_WL_SEAT)
+                send_registry_global(mut c, reg_id, GLOBAL_LINUX_DMABUF, IFACE_LINUX_DMABUF, VER_LINUX_DMABUF)
+                send_registry_global(mut c, reg_id, GLOBAL_WL_OUTPUT, IFACE_WL_OUTPUT, VER_WL_OUTPUT)
+                send_registry_global(mut c, reg_id, GLOBAL_WL_SUBCOMPOSITOR, IFACE_WL_SUBCOMPOSITOR, VER_WL_SUBCOMPOSITOR)
+                send_registry_global(mut c, reg_id, GLOBAL_WL_DATA_DEVICE_MANAGER, IFACE_WL_DATA_DEVICE_MANAGER, VER_WL_DATA_DEVICE_MANAGER)
+                send_registry_global(mut c, reg_id, GLOBAL_WP_VIEWPORTER, IFACE_WP_VIEWPORTER, VER_WP_VIEWPORTER)
+            }
+        }
+        .Registry => {
+            if (hdr.opcode == WL_REGISTRY_REQ_BIND) {
+                let name = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let iface = decode_string(payload, mut pos, limit) catch { _ => { return } }
+                let _ver = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let new_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                if (name == GLOBAL_WL_COMPOSITOR || iface == IFACE_WL_COMPOSITOR) {
+                    c.objects.insert(new_id, ObjectKind.Compositor)
+                } else if (name == GLOBAL_WL_SHM || iface == IFACE_WL_SHM) {
+                    c.objects.insert(new_id, ObjectKind.Shm)
+                    send_shm_format(mut c, new_id, WL_SHM_FORMAT_ARGB8888)
+                    send_shm_format(mut c, new_id, WL_SHM_FORMAT_XRGB8888)
+                    send_shm_format(mut c, new_id, WL_SHM_FORMAT_ABGR8888)
+                    send_shm_format(mut c, new_id, WL_SHM_FORMAT_XBGR8888)
+                } else if (name == GLOBAL_XDG_WM_BASE || iface == IFACE_XDG_WM_BASE) {
+                    c.objects.insert(new_id, ObjectKind.XdgWmBase)
+                    c.wm_base_id = new_id
+                    send_ping(mut c, next_serial)
+                    next_serial += 1
+                } else if (name == GLOBAL_WL_SEAT || iface == IFACE_WL_SEAT) {
+                    c.objects.insert(new_id, ObjectKind.Seat)
+                    send_seat_info(mut c, new_id)
+                } else if (name == GLOBAL_LINUX_DMABUF || iface == IFACE_LINUX_DMABUF) {
+                    c.objects.insert(new_id, ObjectKind.Dmabuf)
+                    send_dmabuf_formats(mut c, new_id)
+                } else if (name == GLOBAL_WL_OUTPUT || iface == IFACE_WL_OUTPUT) {
+                    c.objects.insert(new_id, ObjectKind.Output)
+                    send_output_info(mut c, new_id, out_w, out_h, DEFAULT_OUTPUT_HZ)
+                } else if (name == GLOBAL_WL_SUBCOMPOSITOR || iface == IFACE_WL_SUBCOMPOSITOR) {
+                    c.objects.insert(new_id, ObjectKind.Subcompositor)
+                } else if (name == GLOBAL_WL_DATA_DEVICE_MANAGER || iface == IFACE_WL_DATA_DEVICE_MANAGER) {
+                    c.objects.insert(new_id, ObjectKind.DataDeviceManager)
+                } else if (name == GLOBAL_WP_VIEWPORTER || iface == IFACE_WP_VIEWPORTER) {
+                    c.objects.insert(new_id, ObjectKind.Viewporter)
+                }
+            }
+        }
+        .Compositor => {
+            if (hdr.opcode == WL_COMPOSITOR_REQ_CREATE_SURFACE) {
+                let sid = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                c.objects.insert(sid, ObjectKind.Surface)
+                c.surfaces.push(ServerSurfaceState {
+                    id: sid
+                    xdg_surface_id: 0
+                    toplevel_id: 0
+                    role: SurfaceRole.None
+                    app_id: ""
+                    title: ""
+                    pending_buffer_id: 0
+                    pending_attach: false
+                    current_buffer_id: 0
+                    pending_frame_cbs: []
+                    buffer_scale: 1
+                    min_w: 0
+                    min_h: 0
+                    max_w: 0
+                    max_h: 0
+                    viewport_id: 0
+                    viewport_w: -1
+                    viewport_h: -1
+                    configured: false
+                    commit_seq: 0
+                })
+            } else if (hdr.opcode == WL_COMPOSITOR_REQ_CREATE_REGION) {
+                let rid = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                c.objects.insert(rid, ObjectKind.Region)
+            }
+        }
+        .Shm => {
+            if (hdr.opcode == WL_SHM_REQ_CREATE_POOL) {
+                let pool_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let size_i32 = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+                if (size_i32 <= 0) {
+                    send_display_error(mut c, hdr.object_id, 2, "invalid shm pool size")
+                    return
+                }
+                let fd = pop_rx_fd(mut c)
+                if (fd < 0) {
+                    send_display_error(mut c, hdr.object_id, 1, "shm pool without fd")
+                    return
+                }
+                c.objects.insert(pool_id, ObjectKind.ShmPool)
+                let serial = c.next_pool_serial
+                c.next_pool_serial += 1
+                c.pools.push(ShmPoolState {
+                    id: pool_id
+                    fd: fd
+                    size: size_i32.to_u64()
+                    serial: serial
+                    destroyed: false
+                    ref_count: 0
+                })
+            }
+        }
+        .ShmPool => {
+            if (hdr.opcode == WL_SHM_POOL_REQ_CREATE_BUFFER) {
+                let buf_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let offset = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+                let width = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+                let height = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+                let stride = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+                let format = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let .Some(pidx) = find_pool_idx(c.pools.view_of(), hdr.object_id) else {
+                    send_display_error(mut c, hdr.object_id, 0, "unknown shm pool")
+                    return
+                }
+                let pool_size = c.pools[pidx].size
+                let ok = try {
+                    validate_shm_buffer_bounds(offset, width, height, stride, format, pool_size)?
+                    true
+                } catch {
+                    WireError.Protocol(_) => {
+                        send_display_error(mut c, hdr.object_id, 0, "invalid shm format")
+                        false
+                    }
+                    _ => {
+                        send_display_error(mut c, hdr.object_id, 2, "shm buffer out of bounds")
+                        false
+                    }
+                }
+                if (!ok) {
+                    return
+                }
+                c.objects.insert(buf_id, ObjectKind.Buffer)
+                c.pools[pidx].ref_count += 1
+                c.buffers.push(ShmBufferState {
+                    id: buf_id
+                    pool_serial: c.pools[pidx].serial
+                    offset: offset.to_u32()
+                    width: width.to_u32()
+                    height: height.to_u32()
+                    stride: stride.to_u32()
+                    format: format
+                    is_dmabuf: false
+                    dmabuf_fd: -1
+                })
+            } else if (hdr.opcode == WL_SHM_POOL_REQ_DESTROY) {
+                if (find_pool_idx(c.pools.view_of(), hdr.object_id) is .Some(pidx)) {
+                    c.pools[pidx].destroyed = true
+                    reap_pool(mut c, pidx)
+                }
+                let _r = c.objects.remove(hdr.object_id)
+                send_delete_id(mut c, hdr.object_id)
+            } else if (hdr.opcode == WL_SHM_POOL_REQ_RESIZE) {
+                let new_size_i32 = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+                if (new_size_i32 < 0) {
+                    send_display_error(mut c, hdr.object_id, 2, "invalid shm pool resize")
+                    return
+                }
+                let new_size = new_size_i32.to_u64()
+                if (find_pool_idx(c.pools.view_of(), hdr.object_id) is .Some(pidx)) {
+                    if (new_size < c.pools[pidx].size) {
+                        send_display_error(mut c, hdr.object_id, 2, "shm pool cannot shrink")
+                        return
+                    }
+                    c.pools[pidx].size = new_size
+                }
+            }
+        }
+        .Buffer => {
+            if (hdr.opcode == WL_BUFFER_REQ_DESTROY) {
+                if (find_buffer_idx(c.buffers.view_of(), hdr.object_id) is .Some(bidx)) {
+                    if (c.buffers[bidx].dmabuf_fd >= 0) {
+                        c.closed_fds.push(c.buffers[bidx].dmabuf_fd)
+                    }
+                    let serial = c.buffers[bidx].pool_serial
+                    if (serial != 0 && find_pool_by_serial(c.pools.view_of(), serial) is .Some(pidx)) {
+                        if (c.pools[pidx].ref_count > 0) {
+                            c.pools[pidx].ref_count -= 1
+                        }
+                        reap_pool(mut c, pidx)
+                    }
+                }
+                remove_buffer(mut c.buffers, hdr.object_id)
+                let _r = c.objects.remove(hdr.object_id)
+                if (hdr.object_id < SERVER_ID_START) {
+                    send_delete_id(mut c, hdr.object_id)
+                }
+            }
+        }
+        .Surface => {
+            let .Some(sidx) = find_surface_idx(c.surfaces.view_of(), hdr.object_id) else {
+                return
+            }
+            if (hdr.opcode == WL_SURFACE_REQ_DESTROY) {
+                let cbs = std.mem.take(mut c.surfaces[sidx].pending_frame_cbs)
+                for i in 0..cbs.len() {
+                    send_delete_id(mut c, cbs[i])
+                }
+                remove_surface_state(mut c.surfaces, hdr.object_id)
+                if (c.focus_surface == hdr.object_id) {
+                    c.focus_surface = 0
+                }
+                sync_focus(mut c, mut next_serial)
+                destroy_object(mut c, hdr.object_id)
+            } else if (hdr.opcode == WL_SURFACE_REQ_ATTACH) {
+                let buf_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                c.surfaces[sidx].pending_buffer_id = buf_id
+                c.surfaces[sidx].pending_attach = true
+            } else if (hdr.opcode == WL_SURFACE_REQ_FRAME) {
+                let cb_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                c.surfaces[sidx].pending_frame_cbs.push(cb_id)
+            } else if (hdr.opcode == WL_SURFACE_REQ_SET_BUFFER_SCALE) {
+                let scale = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+                if (scale > 0) {
+                    c.surfaces[sidx].buffer_scale = scale
+                }
+            } else if (hdr.opcode == WL_SURFACE_REQ_SET_OPAQUE_REGION || hdr.opcode == WL_SURFACE_REQ_SET_INPUT_REGION) {
+                let _region_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+            } else if (hdr.opcode == WL_SURFACE_REQ_COMMIT) {
+                let buf_id = c.surfaces[sidx].pending_buffer_id
+                let attached = c.surfaces[sidx].pending_attach
+                let was_mapped = c.surfaces[sidx].current_buffer_id != 0
+                let cbs = std.mem.take(mut c.surfaces[sidx].pending_frame_cbs)
+                c.surfaces[sidx].pending_buffer_id = 0
+                c.surfaces[sidx].pending_attach = false
+                if (attached) {
+                    c.surfaces[sidx].current_buffer_id = buf_id
+                    if (buf_id == 0 && c.focus_surface == hdr.object_id) {
+                        c.focus_surface = 0
+                    }
+                    if (buf_id != 0 && !was_mapped && c.surfaces[sidx].role == .Toplevel) {
+                        c.focus_surface = hdr.object_id
+                    }
+                }
+                if (buf_id != 0) {
+                    if (find_buffer_idx(c.buffers.view_of(), buf_id) is .Some(bidx)) {
+                        c.surfaces[sidx].commit_seq += 1
+                        if (c.buffers[bidx].width > 1 && c.buffers[bidx].height > 1) {
+                            c.real_commits += 1
+                        }
+                        if (c.fd >= 0) {
+                            let buf = c.buffers[bidx]
+                            let fd = if (buf.is_dmabuf) {
+                                buf.dmabuf_fd
+                            } else if (find_pool_by_serial(c.pools.view_of(), buf.pool_serial) is .Some(pidx)) {
+                                c.pools[pidx].fd
+                            } else {
+                                -1
+                            }
+                            c.committed_bufs.push(CommittedBuffer { buf: buf, fd: fd })
+                        }
+                        send_buffer_release(mut c, buf_id)
+                    }
+                }
+                if (!c.surfaces[sidx].configured && c.surfaces[sidx].xdg_surface_id != 0) {
+                    c.surfaces[sidx].configured = true
+                    let ser = next_serial
+                    next_serial += 1
+                    send_xdg_configure(mut c, c.surfaces[sidx].xdg_surface_id, c.surfaces[sidx].toplevel_id, ser)
+                }
+                sync_focus(mut c, mut next_serial)
+                for i in 0..cbs.len() {
+                    send_callback_done(mut c, cbs[i], next_serial)
+                    next_serial += 1
+                    send_delete_id(mut c, cbs[i])
+                }
+            }
+        }
+        .XdgWmBase => {
+            if (hdr.opcode == XDG_WM_BASE_REQ_DESTROY) {
+                if (c.wm_base_id == hdr.object_id) {
+                    c.wm_base_id = 0
+                }
+                let _r = c.objects.remove(hdr.object_id)
+                send_delete_id(mut c, hdr.object_id)
+            } else if (hdr.opcode == XDG_WM_BASE_REQ_GET_XDG_SURFACE) {
+                let xdg_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let surf_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                c.objects.insert(xdg_id, ObjectKind.XdgSurface)
+                if (find_surface_idx(c.surfaces.view_of(), surf_id) is .Some(sidx)) {
+                    c.surfaces[sidx].xdg_surface_id = xdg_id
+                }
+            }
+        }
+        .XdgSurface => {
+            if (hdr.opcode == XDG_SURFACE_REQ_DESTROY) {
+                let _r = c.objects.remove(hdr.object_id)
+                send_delete_id(mut c, hdr.object_id)
+            } else if (hdr.opcode == XDG_SURFACE_REQ_GET_TOPLEVEL) {
+                let tl_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                c.objects.insert(tl_id, ObjectKind.XdgToplevel)
+                if (find_surface_by_xdg(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
+                    c.surfaces[sidx].toplevel_id = tl_id
+                    c.surfaces[sidx].role = SurfaceRole.Toplevel
+                    if (!c.surfaces[sidx].configured) {
+                        c.surfaces[sidx].configured = true
+                        let ser = next_serial
+                        next_serial += 1
+                        send_xdg_configure(mut c, hdr.object_id, tl_id, ser)
+                    }
+                }
+            } else if (hdr.opcode == XDG_SURFACE_REQ_SET_WINDOW_GEOMETRY) {
+                let _x = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+                let _y = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+                let _w = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+                let _h = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+            }
+        }
+        .XdgToplevel => {
+            if (hdr.opcode == XDG_TOPLEVEL_REQ_DESTROY) {
+                let _r = c.objects.remove(hdr.object_id)
+                send_delete_id(mut c, hdr.object_id)
+            } else if (hdr.opcode == XDG_TOPLEVEL_REQ_SET_TITLE) {
+                let title = decode_string(payload, mut pos, limit) catch { _ => { return } }
+                if (find_surface_by_toplevel(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
+                    c.surfaces[sidx].title = title
+                }
+            } else if (hdr.opcode == XDG_TOPLEVEL_REQ_SET_APP_ID) {
+                let app_id = decode_string(payload, mut pos, limit) catch { _ => { return } }
+                if (find_surface_by_toplevel(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
+                    c.surfaces[sidx].app_id = app_id
+                }
+            } else if (hdr.opcode == XDG_TOPLEVEL_REQ_SET_MAX_SIZE) {
+                let w = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+                let h = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+                if (find_surface_by_toplevel(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
+                    c.surfaces[sidx].max_w = w
+                    c.surfaces[sidx].max_h = h
+                }
+            } else if (hdr.opcode == XDG_TOPLEVEL_REQ_SET_MIN_SIZE) {
+                let w = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+                let h = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+                if (find_surface_by_toplevel(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
+                    c.surfaces[sidx].min_w = w
+                    c.surfaces[sidx].min_h = h
+                }
+            }
+        }
+        .Seat => {
+            if (hdr.opcode == WL_SEAT_REQ_GET_POINTER) {
+                let pid = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                c.objects.insert(pid, ObjectKind.Pointer)
+                c.pointer_id = pid
+                c.pointer_entered = 0
+                sync_focus(mut c, mut next_serial)
+            } else if (hdr.opcode == WL_SEAT_REQ_GET_KEYBOARD) {
+                let kid = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                c.objects.insert(kid, ObjectKind.Keyboard)
+                c.keyboard_id = kid
+                if (c.fd >= 0) {
+                    // An unsent keymap keeps its earlier place in the stream.
+                    if (c.pending_keymap_kid == 0) {
+                        c.keymap_at = c.tx_buf.len()
+                    }
+                    c.pending_keymap_kid = kid
+                } else {
+                    send_keyboard_keymap_and_repeat(mut c, kid)
+                }
+                c.keyboard_entered = 0
+                sync_focus(mut c, mut next_serial)
+            } else if (hdr.opcode == WL_SEAT_REQ_GET_TOUCH) {
+                let tid = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                c.objects.insert(tid, ObjectKind.Touch)
+                c.touch_id = tid
+            } else if (hdr.opcode == 3) {
+                // wl_seat.release
+                destroy_object(mut c, hdr.object_id)
+            }
+        }
+        .Region => {
+            // wl_region.destroy; add and subtract need no state here.
+            if (hdr.opcode == 0) {
+                destroy_object(mut c, hdr.object_id)
+            }
+        }
+        .Output => {
+            // wl_output.release
+            if (hdr.opcode == 0) {
+                destroy_object(mut c, hdr.object_id)
+            }
+        }
+        .Pointer => {
+            // wl_pointer.release (opcode 0 is set_cursor)
+            if (hdr.opcode == 1) {
+                if (c.pointer_id == hdr.object_id) {
+                    c.pointer_id = 0
+                    c.pointer_entered = 0
+                }
+                destroy_object(mut c, hdr.object_id)
+            }
+        }
+        .Keyboard => {
+            // wl_keyboard.release
+            if (hdr.opcode == 0) {
+                if (c.keyboard_id == hdr.object_id) {
+                    c.keyboard_id = 0
+                    c.keyboard_entered = 0
+                }
+                if (c.pending_keymap_kid == hdr.object_id) {
+                    c.pending_keymap_kid = 0
+                    c.keymap_at = 0
+                }
+                destroy_object(mut c, hdr.object_id)
+            }
+        }
+        .Touch => {
+            // wl_touch.release
+            if (hdr.opcode == 0) {
+                if (c.touch_id == hdr.object_id) {
+                    c.touch_id = 0
+                }
+                destroy_object(mut c, hdr.object_id)
+            }
+        }
+        .Subcompositor => {
+            if (hdr.opcode == WL_SUBCOMPOSITOR_REQ_DESTROY) {
+                let _r = c.objects.remove(hdr.object_id)
+                send_delete_id(mut c, hdr.object_id)
+            } else if (hdr.opcode == WL_SUBCOMPOSITOR_REQ_GET_SUBSURFACE) {
+                let sub_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let _surf_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let _parent_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                c.objects.insert(sub_id, ObjectKind.Subsurface)
+            }
+        }
+        .Subsurface => {
+            if (hdr.opcode == WL_SUBSURFACE_REQ_DESTROY) {
+                let _r = c.objects.remove(hdr.object_id)
+                send_delete_id(mut c, hdr.object_id)
+            }
+        }
+        .DataDeviceManager => {
+            if (hdr.opcode == WL_DATA_DEVICE_MANAGER_REQ_CREATE_DATA_SOURCE) {
+                let src_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                c.objects.insert(src_id, ObjectKind.DataSource)
+            } else if (hdr.opcode == WL_DATA_DEVICE_MANAGER_REQ_GET_DATA_DEVICE) {
+                let dev_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let _seat_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                c.objects.insert(dev_id, ObjectKind.DataDevice)
+            }
+        }
+        .DataSource => {
+            if (hdr.opcode == WL_DATA_SOURCE_REQ_OFFER) {
+                let _mime = decode_string(payload, mut pos, limit) catch { _ => { return } }
+            } else if (hdr.opcode == WL_DATA_SOURCE_REQ_DESTROY) {
+                let _r = c.objects.remove(hdr.object_id)
+                send_delete_id(mut c, hdr.object_id)
+            } else if (hdr.opcode == WL_DATA_SOURCE_REQ_SET_ACTIONS) {
+                let _actions = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+            }
+        }
+        .DataDevice => {
+            if (hdr.opcode == WL_DATA_DEVICE_REQ_START_DRAG) {
+                let _source_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let _origin_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let _icon_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let _serial = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+            } else if (hdr.opcode == WL_DATA_DEVICE_REQ_SET_SELECTION) {
+                let source_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let _serial = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                if (!clipboard_allowed && source_id != 0) {
+                    send_data_source_cancelled(mut c, source_id)
+                }
+            } else if (hdr.opcode == WL_DATA_DEVICE_REQ_RELEASE) {
+                let _r = c.objects.remove(hdr.object_id)
+                send_delete_id(mut c, hdr.object_id)
+            }
+        }
+        .Viewporter => {
+            if (hdr.opcode == WP_VIEWPORTER_REQ_DESTROY) {
+                let _r = c.objects.remove(hdr.object_id)
+                send_delete_id(mut c, hdr.object_id)
+            } else if (hdr.opcode == WP_VIEWPORTER_REQ_GET_VIEWPORT) {
+                let vp_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let surf_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                c.objects.insert(vp_id, ObjectKind.Viewport)
+                if (find_surface_idx(c.surfaces.view_of(), surf_id) is .Some(sidx)) {
+                    c.surfaces[sidx].viewport_id = vp_id
+                }
+            }
+        }
+        .Viewport => {
+            if (hdr.opcode == WP_VIEWPORT_REQ_DESTROY) {
+                if (find_surface_by_viewport(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
+                    c.surfaces[sidx].viewport_id = 0
+                    c.surfaces[sidx].viewport_w = -1
+                    c.surfaces[sidx].viewport_h = -1
+                }
+                let _r = c.objects.remove(hdr.object_id)
+                send_delete_id(mut c, hdr.object_id)
+            } else if (hdr.opcode == WP_VIEWPORT_REQ_SET_SOURCE) {
+                let _x = decode_fixed(payload, mut pos, limit) catch { _ => { return } }
+                let _y = decode_fixed(payload, mut pos, limit) catch { _ => { return } }
+                let _w = decode_fixed(payload, mut pos, limit) catch { _ => { return } }
+                let _h = decode_fixed(payload, mut pos, limit) catch { _ => { return } }
+            } else if (hdr.opcode == WP_VIEWPORT_REQ_SET_DESTINATION) {
+                let w = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+                let h = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+                if (!validate_viewport_dest(w, h)) {
+                    send_display_error(mut c, hdr.object_id, 0, "invalid viewport destination")
+                    return
+                }
+                if (find_surface_by_viewport(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
+                    c.surfaces[sidx].viewport_w = w
+                    c.surfaces[sidx].viewport_h = h
+                }
+            }
+        }
+        .Dmabuf => {
+            if (hdr.opcode == ZWP_LINUX_DMABUF_REQ_DESTROY) {
+                let _r = c.objects.remove(hdr.object_id)
+                send_delete_id(mut c, hdr.object_id)
+            } else if (hdr.opcode == ZWP_LINUX_DMABUF_REQ_CREATE_PARAMS) {
+                let params_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                c.objects.insert(params_id, ObjectKind.DmabufParams)
+                c.dmabuf_params.push(DmabufParamsState {
+                    id: params_id
+                    fd: -1
+                    offset: 0
+                    stride: 0
+                    mod_hi: 0
+                    mod_lo: 0
+                    has_plane0: false
+                    used: false
+                })
+            }
+        }
+        .DmabufParams => {
+            if (hdr.opcode == ZWP_LINUX_BUFFER_PARAMS_REQ_DESTROY) {
+                if (find_dmabuf_params_idx(c.dmabuf_params.view_of(), hdr.object_id) is .Some(pidx)) {
+                    if (c.dmabuf_params[pidx].fd >= 0) {
+                        c.closed_fds.push(c.dmabuf_params[pidx].fd)
+                    }
+                }
+                remove_dmabuf_params(mut c.dmabuf_params, hdr.object_id)
+                let _r = c.objects.remove(hdr.object_id)
+                send_delete_id(mut c, hdr.object_id)
+            } else if (hdr.opcode == ZWP_LINUX_BUFFER_PARAMS_REQ_ADD) {
+                let plane_idx = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let offset = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let stride = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let mod_hi = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let mod_lo = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let plane_fd = pop_rx_fd(mut c)
+                if (plane_idx == 0) {
+                    if (find_dmabuf_params_idx(c.dmabuf_params.view_of(), hdr.object_id) is .Some(pidx)) {
+                        if (!c.dmabuf_params[pidx].used && !c.dmabuf_params[pidx].has_plane0) {
+                            c.dmabuf_params[pidx].fd = plane_fd
+                            c.dmabuf_params[pidx].offset = offset
+                            c.dmabuf_params[pidx].stride = stride
+                            c.dmabuf_params[pidx].mod_hi = mod_hi
+                            c.dmabuf_params[pidx].mod_lo = mod_lo
+                            c.dmabuf_params[pidx].has_plane0 = true
+                        } else if (plane_fd >= 0) {
+                            c.closed_fds.push(plane_fd)
+                        }
+                    } else if (plane_fd >= 0) {
+                        c.closed_fds.push(plane_fd)
+                    }
+                } else if (plane_fd >= 0) {
+                    c.closed_fds.push(plane_fd)
+                }
+            } else if (hdr.opcode == ZWP_LINUX_BUFFER_PARAMS_REQ_CREATE) {
+                let width = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+                let height = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+                let format = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let flags = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let .Some(pidx) = find_dmabuf_params_idx(c.dmabuf_params.view_of(), hdr.object_id) else {
+                    send_dmabuf_params_failed(mut c, hdr.object_id)
+                    return
+                }
+                let p = c.dmabuf_params[pidx]
+                if (p.used || flags != 0 || !p.has_plane0 || !validate_dmabuf_params(width, height, format, p.offset, p.stride, p.mod_hi, p.mod_lo)) {
+                    if (p.fd >= 0) {
+                        c.closed_fds.push(p.fd)
+                    }
+                    c.dmabuf_params[pidx].fd = -1
+                    c.dmabuf_params[pidx].has_plane0 = false
+                    c.dmabuf_params[pidx].used = true
+                    send_dmabuf_params_failed(mut c, hdr.object_id)
+                    return
+                }
+                if (c.next_server_id == 0xFFFFFFFF) {
+                    if (p.fd >= 0) {
+                        c.closed_fds.push(p.fd)
+                    }
+                    c.dmabuf_params[pidx].fd = -1
+                    c.dmabuf_params[pidx].has_plane0 = false
+                    c.dmabuf_params[pidx].used = true
+                    send_dmabuf_params_failed(mut c, hdr.object_id)
+                    return
+                }
+                let buf_id = c.next_server_id
+                c.next_server_id += 1
+                c.dmabuf_params[pidx].fd = -1
+                c.dmabuf_params[pidx].has_plane0 = false
+                c.dmabuf_params[pidx].used = true
+                c.objects.insert(buf_id, ObjectKind.Buffer)
+                c.buffers.push(ShmBufferState {
+                    id: buf_id
+                    pool_serial: 0
+                    offset: p.offset
+                    width: width.to_u32()
+                    height: height.to_u32()
+                    stride: p.stride
+                    format: format
+                    is_dmabuf: true
+                    dmabuf_fd: p.fd
+                })
+                send_dmabuf_params_created(mut c, hdr.object_id, buf_id)
+            } else if (hdr.opcode == ZWP_LINUX_BUFFER_PARAMS_REQ_CREATE_IMMED) {
+                let buf_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let width = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+                let height = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+                let format = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let flags = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+                let .Some(pidx) = find_dmabuf_params_idx(c.dmabuf_params.view_of(), hdr.object_id) else {
+                    send_display_error(mut c, hdr.object_id, 0, "unknown dmabuf params")
+                    return
+                }
+                let p = c.dmabuf_params[pidx]
+                if (p.used || flags != 0 || !p.has_plane0 || !validate_dmabuf_params(width, height, format, p.offset, p.stride, p.mod_hi, p.mod_lo)) {
+                    if (p.fd >= 0) {
+                        c.closed_fds.push(p.fd)
+                    }
+                    c.dmabuf_params[pidx].fd = -1
+                    c.dmabuf_params[pidx].has_plane0 = false
+                    c.dmabuf_params[pidx].used = true
+                    send_display_error(mut c, hdr.object_id, 2, "invalid dmabuf params")
+                    return
+                }
+                c.dmabuf_params[pidx].fd = -1
+                c.dmabuf_params[pidx].has_plane0 = false
+                c.dmabuf_params[pidx].used = true
+                c.objects.insert(buf_id, ObjectKind.Buffer)
+                c.buffers.push(ShmBufferState {
+                    id: buf_id
+                    pool_serial: 0
+                    offset: p.offset
+                    width: width.to_u32()
+                    height: height.to_u32()
+                    stride: p.stride
+                    format: format
+                    is_dmabuf: true
+                    dmabuf_fd: p.fd
+                })
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn WaylandServer.set_clipboard_allowed(mut s: WaylandServer, allowed: bool) {
+    s.clipboard_allowed = allowed
+}
+
+pub fn WaylandServer.accept_client(mut s: WaylandServer) -> u32 {
+    let cid = s.next_client_id
+    s.next_client_id += 1
+    s.clients.push(new_server_client(cid))
+    cid
+}
+
+// Dispatches every complete message in `rx_buf`, shifting the leftover once.
+priv fn dispatch_rx(
+    mut c: ServerClient,
+    mut next_serial: u32,
+    clipboard_allowed: bool,
+    out_w: u32,
+    out_h: u32
+) -> u32 {
+    let rx = std.mem.take(mut c.rx_buf)
+    let pos: u64 = 0
+    let processed: u32 = 0
+    while (!c.fatal && rx.len() - pos >= WIRE_HEADER_SIZE) {
+        let hdr = decode_header(rx.view_of(), pos) catch {
+            _ => {
+                c.closed = true
+                break
+            }
+        }
+        let msg_size = hdr.size.to_u64()
+        if (rx.len() - pos < msg_size) {
+            break
+        }
+        let payload = rx.view_of()[pos + WIRE_HEADER_SIZE..pos + msg_size]
+        dispatch_message(mut c, mut next_serial, clipboard_allowed, out_w, out_h, hdr, payload)
+        pos += msg_size
+        processed += 1
+    }
+    rx.consume(pos)
+    c.rx_buf = rx
+    processed
+}
+
+// Forgets commits whose fd is queued for close: nothing here reads them, and a
+// later flush would leave them naming a closed (or reused) fd.
+priv fn drop_closed_commits(mut c: ServerClient) {
+    let closing = c.closed_fds.clone()
+    c.committed_bufs.retain { b => !closing.contains(b.fd) }
+}
+
+priv fn collect_commits(mut c: ServerClient, mut total: u64) {
+    total += c.real_commits
+    c.real_commits = 0
+}
+
+/// Commits of buffers over 1x1 since the server was bound.
+pub fn WaylandServer.commit_count(s: view WaylandServer) -> u64 {
+    s.commit_seq
+}
+
+pub fn WaylandServer.has_pending_tx(s: view WaylandServer) -> bool {
+    for i in 0..s.clients.len() {
+        if (!s.clients[i].closed && !s.clients[i].tx_buf.is_empty()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Drops the cached live frame so a screenshot cannot return it.
+pub fn WaylandServer.clear_primary_frame(mut s: WaylandServer) {
+    s.live_surfaces.clear()
+    s.live_owner = 0
+}
+
+/// Every 500 ms pings each client bound to `xdg_wm_base`, waking threads stuck in `poll()`.
+/// The caller must not tick while the container is frozen.
+pub fn WaylandServer.tick_keepalive(mut s: WaylandServer, now_ms: u64) needs { droid_sys.Sys } {
+    if (s.last_ping_ms != 0 && now_ms < s.last_ping_ms + 500) {
+        return
+    }
+    s.last_ping_ms = now_ms
+    for i in 0..s.clients.len() {
+        if (!s.clients[i].closed && s.clients[i].wm_base_id != 0) {
+            let serial = next_serial_val(mut s)
+            send_ping(mut s.clients[i], serial)
+            flush_client_live(mut s.clients[i])
+        }
+    }
+}
+
+pub fn WaylandServer.drop_client(mut s: WaylandServer, client_id: u32) needs { droid_sys.Sys } {
+    for i in 0..s.clients.len() {
+        if (s.clients[i].id == client_id) {
+            close_client_fds(s.clients[i])
+        }
+    }
+    s.clients.retain { c => c.id != client_id }
+    if (s.live_owner == client_id) {
+        s.clear_primary_frame()
+    }
+}
+
+pub fn WaylandServer.process_client_bytes(mut s: WaylandServer, client_id: u32, data: [u8]) -> u32 {
+    for i in 0..s.clients.len() {
+        if (s.clients[i].id == client_id && !s.clients[i].closed) {
+            push_bytes(mut s.clients[i].rx_buf, data)
+            let handled = dispatch_rx(mut s.clients[i], mut s.next_serial, s.clipboard_allowed, s.width, s.height)
+            drop_closed_commits(mut s.clients[i])
+            collect_commits(mut s.clients[i], mut s.commit_seq)
+            return handled
+        }
+    }
+    0
+}
+
+pub fn WaylandServer.drain_client_out(mut s: WaylandServer, client_id: u32) -> Vec<u8> {
+    for i in 0..s.clients.len() {
+        if (s.clients[i].id == client_id) {
+            s.clients[i].keymap_at = 0
+            return std.mem.take(mut s.clients[i].tx_buf)
+        }
+    }
+    []
+}
+
+pub fn WaylandServer.surfaces(s: view WaylandServer) -> Vec<SurfaceFrame> {
+    s.live_surfaces.clone()
+}
+
+pub fn WaylandServer.surface_count(s: view WaylandServer) -> u64 {
+    s.live_surfaces.len()
+}
+
+/// True once a frame larger than the 1x1 calibration buffer is live.
+pub fn WaylandServer.has_real_surface(s: view WaylandServer) -> bool {
+    !s.live_surfaces.is_empty() && s.live_surfaces[0].width > 1 && s.live_surfaces[0].height > 1
+}
+
+/// Writes the live frame as PNG without copying its pixels and reports its size and blankness.
+pub fn WaylandServer.capture_primary_png(
+    mut s: WaylandServer,
+    path: str
+) -> PrimaryCapture needs { std.sys.Fs } fails { CaptureError } {
+    if (s.live_surfaces.is_empty()) {
+        return PrimaryCapture { captured: false, width: 0, height: 0, blank: true }
+    }
+    let w = s.live_surfaces[0].width
+    let h = s.live_surfaces[0].height
+    let blank = Capture.is_blank(s.live_surfaces[0])
+    let img = image.Image { w: w, h: h, pixels: std.mem.take(mut s.live_surfaces[0].pixels) }
+    let wrote: Result<bool, CaptureError> = try {
+        write_image_png(path, img)?
+        .Ok(true)
+    } catch {
+        e => { .Err(e) }
+    }
+    s.live_surfaces[0].pixels = std.mem.take(mut img.pixels)
+    match (move wrote) {
+        .Ok(_) => PrimaryCapture { captured: true, width: w, height: h, blank: blank }
+        .Err(e) => { fail e }
+    }
+}
+
+pub fn WaylandServer.client_count(s: view WaylandServer) -> u64 {
+    s.clients.len()
+}
+
+/// Appends the listener and every live client fd, for an event-driven wait.
+pub fn WaylandServer.collect_poll_fds(s: view WaylandServer, mut out: Vec<i32>) {
+    if (s.listen_fd >= 0) {
+        out.push(s.listen_fd)
+    }
+    for i in 0..s.clients.len() {
+        if (s.clients[i].fd >= 0 && !s.clients[i].closed) {
+            out.push(s.clients[i].fd)
+        }
+    }
+}
+
+pub fn WaylandServer.broadcast_touch(
+    mut s: WaylandServer,
+    action: TouchAction,
+    x: i32,
+    y: i32,
+    time_ms: u32
+) needs { droid_sys.Sys } {
+    for i in 0..s.clients.len() {
+        if (!s.clients[i].closed && s.clients[i].touch_id != 0) {
+            let cid = s.clients[i].id
+            // The first mapped surface over 1x1, else the first mapped one.
+            let sid: u32 = {
+                let chosen: u32 = 0
+                for j in 0..s.clients[i].surfaces.len() {
+                    let bid = s.clients[i].surfaces[j].current_buffer_id
+                    if (bid != 0) {
+                        if (chosen == 0) {
+                            chosen = s.clients[i].surfaces[j].id
+                        }
+                        if (find_buffer_idx(s.clients[i].buffers.view_of(), bid) is .Some(bidx)) {
+                            let bw = s.clients[i].buffers[bidx].width
+                            let bh = s.clients[i].buffers[bidx].height
+                            if (bw > 1 || bh > 1) {
+                                chosen = s.clients[i].surfaces[j].id
+                                break
+                            }
+                        }
+                    }
+                }
+                chosen
+            }
+            if (sid == 0) {
+                continue
+            }
+            s.send_touch(cid, sid, action, x, y, time_ms)
+            flush_client_live(mut s.clients[i])
+        }
+    }
+}
+
+pub fn WaylandServer.broadcast_key(
+    mut s: WaylandServer,
+    key: u32,
+    pressed: bool,
+    time_ms: u32
+) needs { droid_sys.Sys } {
+    for i in 0..s.clients.len() {
+        if (!s.clients[i].closed && s.clients[i].keyboard_id != 0) {
+            let cid = s.clients[i].id
+            s.send_key(cid, key, pressed, time_ms)
+            flush_client_live(mut s.clients[i])
+        }
+    }
+}
+
+pub fn WaylandServer.send_touch(
+    mut s: WaylandServer,
+    client_id: u32,
+    surface_id: u32,
+    action: TouchAction,
+    x: i32,
+    y: i32,
+    time_ms: u32
+) {
+    for i in 0..s.clients.len() {
+        if (s.clients[i].id == client_id && s.clients[i].touch_id != 0 && !s.clients[i].closed) {
+            let tid = s.clients[i].touch_id
+            let xf = fixed_from_i32(x)
+            let yf = fixed_from_i32(y)
+            let ser = next_serial_val(mut s)
+            match (action) {
+                .Down => {
+                    let body = std.bytes.Bytes.with_capacity(24)
+                    encode_u32(mut body, ser)
+                    encode_u32(mut body, time_ms)
+                    encode_u32(mut body, surface_id)
+                    encode_i32(mut body, 0)
+                    encode_fixed(mut body, xf)
+                    encode_fixed(mut body, yf)
+                    let bv = std.bytes.Bytes.into_vec(move body)
+                    let _ok = try {
+                        let pkt = finish_message(tid, WL_TOUCH_EVT_DOWN, bv.view_of())?
+                        emit_raw(mut s.clients[i], pkt.view_of())
+                        true
+                    } catch { _ => false }
+                }
+                .Motion => {
+                    let body = std.bytes.Bytes.with_capacity(16)
+                    encode_u32(mut body, time_ms)
+                    encode_i32(mut body, 0)
+                    encode_fixed(mut body, xf)
+                    encode_fixed(mut body, yf)
+                    let bv = std.bytes.Bytes.into_vec(move body)
+                    let _ok = try {
+                        let pkt = finish_message(tid, WL_TOUCH_EVT_MOTION, bv.view_of())?
+                        emit_raw(mut s.clients[i], pkt.view_of())
+                        true
+                    } catch { _ => false }
+                }
+                .Up => {
+                    let body = std.bytes.Bytes.with_capacity(12)
+                    encode_u32(mut body, ser)
+                    encode_u32(mut body, time_ms)
+                    encode_i32(mut body, 0)
+                    let bv = std.bytes.Bytes.into_vec(move body)
+                    let _ok = try {
+                        let pkt = finish_message(tid, WL_TOUCH_EVT_UP, bv.view_of())?
+                        emit_raw(mut s.clients[i], pkt.view_of())
+                        true
+                    } catch { _ => false }
+                }
+                .Cancel => {}
+            }
+            let frame_pkt = build_empty_message(tid, WL_TOUCH_EVT_FRAME)
+            emit_raw(mut s.clients[i], frame_pkt.view_of())
+            break
+        }
+    }
+}
+
+pub fn WaylandServer.send_pointer(
+    mut s: WaylandServer,
+    client_id: u32,
+    surface_id: u32,
+    action: PointerAction,
+    x: i32,
+    y: i32,
+    button: u32,
+    time_ms: u32
+) {
+    for i in 0..s.clients.len() {
+        if (s.clients[i].id == client_id && s.clients[i].pointer_id != 0 && !s.clients[i].closed) {
+            let pid = s.clients[i].pointer_id
+            let xf = fixed_from_i32(x)
+            let yf = fixed_from_i32(y)
+            let ser = next_serial_val(mut s)
+            match (action) {
+                .Move => {
+                    let body = std.bytes.Bytes.with_capacity(12)
+                    encode_u32(mut body, time_ms)
+                    encode_fixed(mut body, xf)
+                    encode_fixed(mut body, yf)
+                    let bv = std.bytes.Bytes.into_vec(move body)
+                    let _ok = try {
+                        let pkt = finish_message(pid, WL_POINTER_EVT_MOTION, bv.view_of())?
+                        emit_raw(mut s.clients[i], pkt.view_of())
+                        true
+                    } catch { _ => false }
+                }
+                .Down => {
+                    let body = std.bytes.Bytes.with_capacity(16)
+                    encode_u32(mut body, ser)
+                    encode_u32(mut body, time_ms)
+                    encode_u32(mut body, button)
+                    encode_u32(mut body, 1)
+                    let bv = std.bytes.Bytes.into_vec(move body)
+                    let _ok = try {
+                        let pkt = finish_message(pid, WL_POINTER_EVT_BUTTON, bv.view_of())?
+                        emit_raw(mut s.clients[i], pkt.view_of())
+                        true
+                    } catch { _ => false }
+                }
+                .Up => {
+                    let body = std.bytes.Bytes.with_capacity(16)
+                    encode_u32(mut body, ser)
+                    encode_u32(mut body, time_ms)
+                    encode_u32(mut body, button)
+                    encode_u32(mut body, 0)
+                    let bv = std.bytes.Bytes.into_vec(move body)
+                    let _ok = try {
+                        let pkt = finish_message(pid, WL_POINTER_EVT_BUTTON, bv.view_of())?
+                        emit_raw(mut s.clients[i], pkt.view_of())
+                        true
+                    } catch { _ => false }
+                }
+                .Axis => {
+                    let _ = surface_id
+                }
+            }
+            let frame_pkt = build_empty_message(pid, WL_POINTER_EVT_FRAME)
+            emit_raw(mut s.clients[i], frame_pkt.view_of())
+            break
+        }
+    }
+}
+
+pub fn WaylandServer.send_key(
+    mut s: WaylandServer,
+    client_id: u32,
+    key: u32,
+    pressed: bool,
+    time_ms: u32
+) {
+    for i in 0..s.clients.len() {
+        if (s.clients[i].id == client_id && s.clients[i].keyboard_id != 0 && !s.clients[i].closed) {
+            let kid = s.clients[i].keyboard_id
+            let ser = next_serial_val(mut s)
+            let state: u32 = if (pressed) { 1 } else { 0 }
+            let body = std.bytes.Bytes.with_capacity(16)
+            encode_u32(mut body, ser)
+            encode_u32(mut body, time_ms)
+            encode_u32(mut body, key)
+            encode_u32(mut body, state)
+            let bv = std.bytes.Bytes.into_vec(move body)
+            let _ok = try {
+                let pkt = finish_message(kid, WL_KEYBOARD_EVT_KEY, bv.view_of())?
+                emit_raw(mut s.clients[i], pkt.view_of())
+                true
+            } catch { _ => false }
+            break
+        }
+    }
+}
+
+pub fn WaylandServer.send_close(mut s: WaylandServer, client_id: u32, surface_id: u32) {
+    for i in 0..s.clients.len() {
+        if (s.clients[i].id == client_id && !s.clients[i].closed) {
+            if (find_surface_idx(s.clients[i].surfaces.view_of(), surface_id) is .Some(sidx)) {
+                let tl_id = s.clients[i].surfaces[sidx].toplevel_id
+                if (tl_id != 0) {
+                    let pkt = build_empty_message(tl_id, XDG_TOPLEVEL_EVT_CLOSE)
+                    emit_raw(mut s.clients[i], pkt.view_of())
+                }
+            }
+            break
+        }
+    }
+}
+
+priv fn close_client_fds(c: view ServerClient) needs { droid_sys.Sys } {
+    for i in 0..c.pools.len() {
+        try_close_fd(c.pools[i].fd)
+    }
+    for i in 0..c.buffers.len() {
+        if (c.buffers[i].dmabuf_fd >= 0) {
+            try_close_fd(c.buffers[i].dmabuf_fd)
+        }
+    }
+    for i in 0..c.dmabuf_params.len() {
+        if (c.dmabuf_params[i].fd >= 0) {
+            try_close_fd(c.dmabuf_params[i].fd)
+        }
+    }
+    for i in 0..c.rx_fds.len() {
+        try_close_fd(c.rx_fds[i])
+    }
+    for i in 0..c.closed_fds.len() {
+        try_close_fd(c.closed_fds[i])
+    }
+    try_close_fd(c.fd)
+}
+
+priv fn send_keyboard_keymap_live(mut c: ServerClient, kid: u32) needs { droid_sys.Sys } {
+    let keymap = "xkb_keymap { xkb_keycodes \"evdev\" { minimum = 8; maximum = 255; <ESC> = 9; }; xkb_types \"complete\" { }; xkb_compatibility \"complete\" { }; xkb_symbols \"pc\" { key <ESC> { [ Escape ] }; }; };\n"
+    let km_size = keymap.len() + 1
+    let shm_opt: Option<droid_sys.ShmBuf> = try {
+        .Some(droid_sys.Sys.memfd_create("droid-keymap", km_size)?)
+    } catch {
+        _ => .None
+    }
+    let .Some(shm) = shm_opt else {
+        c.closed = true
+        return
+    }
+    let km_bytes = std.bytes.Bytes.with_capacity(km_size)
+    km_bytes.push_str(keymap)
+    km_bytes.push_byte(0)
+    let km_vec = std.bytes.Bytes.into_vec(move km_bytes)
+    let write_ok = try {
+        let _n = droid_sys.Sys.shm_write(shm.fd, 0, km_vec.view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    if (!write_ok) {
+        try_close_fd(shm.fd)
+        c.closed = true
+        return
+    }
+    let kbody = std.bytes.Bytes.with_capacity(8)
+    encode_u32(mut kbody, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1)
+    encode_u32(mut kbody, km_size.to_u32())
+    let kv = std.bytes.Bytes.into_vec(move kbody)
+    let pkt_ok = try {
+        let pkt = finish_message(kid, WL_KEYBOARD_EVT_KEYMAP, kv.view_of())?
+        send_raw_with_fd_live(c.fd, pkt.view_of(), shm.fd)
+    } catch {
+        _ => false
+    }
+    try_close_fd(shm.fd)
+    if (!pkt_ok) {
+        c.closed = true
+        return
+    }
+    // wl_keyboard.repeat_info (opcode 5): rate=25, delay=400
+    let rbody = std.bytes.Bytes.with_capacity(8)
+    encode_i32(mut rbody, 25)
+    encode_i32(mut rbody, 400)
+    let rv = std.bytes.Bytes.into_vec(move rbody)
+    let _ok2 = try {
+        let pkt = finish_message(kid, WL_KEYBOARD_EVT_REPEAT_INFO, rv.view_of())?
+        emit_raw(mut c, pkt.view_of())
+        true
+    } catch { _ => false }
+}
+
+priv fn flush_pending_tx_live(mut c: ServerClient) needs { droid_sys.Sys } {
+    if (!c.tx_buf.is_empty()) {
+        if (!flush_tx_buf_live(c.fd, mut c.tx_buf, std.u64.MAX)) {
+            c.closed = true
+        }
+    }
+}
+
+priv fn flush_client_live(mut c: ServerClient) needs { droid_sys.Sys } {
+    let fds_to_close = std.mem.take(mut c.closed_fds)
+    for i in 0..fds_to_close.len() {
+        try_close_fd(fds_to_close[i])
+    }
+    if (c.fd < 0 || c.closed) {
+        return
+    }
+    if (c.pending_keymap_kid != 0) {
+        if (c.keymap_at > 0) {
+            let before = c.tx_buf.len()
+            if (!flush_tx_buf_live(c.fd, mut c.tx_buf, c.keymap_at)) {
+                c.closed = true
+                return
+            }
+            c.keymap_at -= before - c.tx_buf.len()
+            if (c.keymap_at > 0) {
+                return
+            }
+        }
+        let kid = c.pending_keymap_kid
+        c.pending_keymap_kid = 0
+        send_keyboard_keymap_live(mut c, kid)
+        if (c.closed) {
+            return
+        }
+    }
+    flush_pending_tx_live(mut c)
+}
+
+priv fn read_committed_live(
+    entry: CommittedBuffer,
+    move dst: Vec<u8>
+) -> Option<Vec<u8>> needs { droid_sys.Sys } {
+    let b = entry.buf
+    let fd = entry.fd
+    if (fd < 0) {
+        return .None
+    }
+    try {
+        if (b.is_dmabuf) {
+            .Some(droid_sys.Sys.dmabuf_read_rgba_into(fd, b.offset.to_u64(), b.stride, b.width, b.height, b.format, move dst)?)
+        } else {
+            .Some(droid_sys.Sys.shm_read_rgba_into(fd, b.offset.to_u64(), b.stride, b.width, b.height, b.format, move dst)?)
+        }
+    } catch {
+        _ => .None
+    }
+}
+
+// Publishes the newest readable committed buffer, preferring ones over 1x1: the
+// others in the batch are superseded. If none reads, the live frame stays as is.
+priv fn commit_client_frames_live(
+    mut c: ServerClient,
+    mut live_surfaces: Vec<SurfaceFrame>,
+    mut scratch: Vec<u8>,
+    mut live_owner: u32
+) needs { droid_sys.Sys, std.sys.Stdio } {
+    if (c.committed_bufs.is_empty()) {
+        return
+    }
+    let bufs = std.mem.take(mut c.committed_bufs)
+    let failed: Option<ShmBufferState> = .None
+    for pass in 0..2 {
+        let i = bufs.len()
+        while (i > 0) {
+            i -= 1
+            let entry = bufs[i]
+            let b = entry.buf
+            if ((b.width > 1 && b.height > 1) != (pass == 0)) {
+                continue
+            }
+            // A 1x1 calibration buffer never replaces a real frame.
+            if (b.width <= 1 && b.height <= 1 && !live_surfaces.is_empty()) {
+                if (live_surfaces[0].width > 1 || live_surfaces[0].height > 1) {
+                    continue
+                }
+            }
+            let dst = std.mem.take(mut scratch)
+            let .Some(pixels) = read_committed_live(entry, move dst) else {
+                failed = .Some(b)
+                continue
+            }
+            if (live_surfaces.is_empty()) {
+                live_surfaces.push(SurfaceFrame { width: b.width, height: b.height, stride: b.width * 4, pixels: pixels })
+            } else {
+                scratch = std.mem.replace(mut live_surfaces[0].pixels, move pixels)
+                live_surfaces[0].width = b.width
+                live_surfaces[0].height = b.height
+                live_surfaces[0].stride = b.width * 4
+            }
+            live_owner = c.id
+            bufs.clear()
+            c.committed_bufs = bufs
+            return
+        }
+    }
+    bufs.clear()
+    c.committed_bufs = bufs
+    if (failed is .Some(b)) {
+        let _ = std.sys.Stdio.eprintln("wayland: dropped frame (client ${c.id}, buffer ${b.id}, ${b.width}x${b.height}, dmabuf=${b.is_dmabuf}): pixels unreadable")
+    }
+}
+
+pub fn WaylandServer.bind(sock_path: str) -> WaylandServer needs { droid_sys.Sys } fails { WireError } {
+    let fd = droid_sys.Sys.unix_listen(sock_path) catch {
+        e => { fail .Sys(e) }
+    }
+    let s = WaylandServer.new()
+    s.listen_fd = fd
+    s
+}
+
+pub fn WaylandServer.poll_once(
+    mut s: WaylandServer,
+    timeout_ms: i32
+) -> u32 needs { droid_sys.Sys, std.sys.Stdio } fails { WireError } {
+    if (s.listen_fd < 0) {
+        fail .Protocol("server listen socket closed")
+    }
+    let handled: u32 = 0
+    // Accept any pending clients non-blocking.
+    while (true) {
+        // A failed accept (e.g. EMFILE) must not starve the connected clients.
+        let accepted: Option<i32> = droid_sys.Sys.unix_accept(s.listen_fd) catch {
+            _ => .None
+        }
+        let .Some(cfd) = accepted else {
+            break
+        }
+        let _nb = try { droid_sys.Sys.set_nonblock(cfd)?; true } catch { _ => false }
+        let cid = s.next_client_id
+        s.next_client_id += 1
+        s.clients.push(new_server_client_fd(cid, cfd))
+    }
+
+    // Read, dispatch, commit frames, and flush each live client.
+    for i in 0..s.clients.len() {
+        if (s.clients[i].fd < 0 || s.clients[i].closed) {
+            continue
+        }
+        let wait_ms = if (i == 0) { timeout_ms } else { 0 }
+        let readable = droid_sys.Sys.poll_readable(s.clients[i].fd, wait_ms) catch {
+            _ => {
+                s.clients[i].closed = true
+                continue
+            }
+        }
+        if (readable) {
+            let msg_opt: Option<droid_sys.RecvMsg> = try {
+                .Some(droid_sys.Sys.recv_fds(s.clients[i].fd, 65536, 32)?)
+            } catch {
+                droid_sys.SysError.Again => .None
+                _ => {
+                    s.clients[i].closed = true
+                    .None
+                }
+            }
+            if (msg_opt is .Some(msg)) {
+                push_bytes(mut s.clients[i].rx_buf, msg.bytes.view_of())
+                for j in 0..msg.fds.len() {
+                    s.clients[i].rx_fds.push(msg.fds[j])
+                }
+            }
+        }
+        if (!s.clients[i].closed) {
+            handled += dispatch_rx(mut s.clients[i], mut s.next_serial, s.clipboard_allowed, s.width, s.height)
+            collect_commits(mut s.clients[i], mut s.commit_seq)
+            commit_client_frames_live(mut s.clients[i], mut s.live_surfaces, mut s.scratch, mut s.live_owner)
+        }
+        if (!s.clients[i].closed) {
+            flush_client_live(mut s.clients[i])
+        }
+        if (s.clients[i].fatal) {
+            s.clients[i].closed = true
+        }
+    }
+
+    // Reap closed clients, closing all associated fds.
+    let any_closed = false
+    for i in 0..s.clients.len() {
+        if (s.clients[i].closed) {
+            close_client_fds(s.clients[i])
+            any_closed = true
+            if (s.live_owner == s.clients[i].id) {
+                s.clear_primary_frame()
+            }
+        }
+    }
+    if (any_closed) {
+        s.clients.retain { c => !c.closed }
+    }
+    handled
+}
+
+pub fn WaylandServer.close(move s: WaylandServer) needs { droid_sys.Sys } {
+    for i in 0..s.clients.len() {
+        close_client_fds(s.clients[i])
+    }
+    try_close_fd(s.listen_fd)
+}

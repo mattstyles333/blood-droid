@@ -1,0 +1,151 @@
+default:
+  tags:
+    - shell
+  interruptible: true
+
+variables:
+  DOCKER_BUILDKIT: "1"
+
+stages:
+  - check
+  - build
+  - prove
+  - release
+
+check:
+  stage: check
+  script:
+    - docker build --target check -t blood-droid:check-$CI_COMMIT_SHORT_SHA .
+  after_script:
+    - docker image rm -f blood-droid:check-$CI_COMMIT_SHORT_SHA >/dev/null 2>&1 || true
+
+build:
+  stage: build
+  script:
+    - docker build --target build -t blood-droid:build-$CI_COMMIT_SHORT_SHA .
+    - rm -rf build && mkdir -p build
+    - cid=$(docker create blood-droid:build-$CI_COMMIT_SHORT_SHA)
+    - trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+    - docker cp "$cid:/out/blood-droid" build/blood-droid
+    - docker cp "$cid:/out/blood-droid-tear" build/blood-droid-tear
+    - docker cp "$cid:/out/blood-droid-bridge" build/blood-droid-bridge
+    - docker cp "$cid:/out/blood-droid-bridge-android-x86_64" build/blood-droid-bridge-android-x86_64
+    - docker cp "$cid:/out/blood-droid-bridge-android-arm64" build/blood-droid-bridge-android-arm64
+  after_script:
+    - docker image rm -f blood-droid:build-$CI_COMMIT_SHORT_SHA >/dev/null 2>&1 || true
+  artifacts:
+    paths:
+      - build/blood-droid
+      - build/blood-droid-tear
+      - build/blood-droid-bridge
+      - build/blood-droid-bridge-android-x86_64
+      - build/blood-droid-bridge-android-arm64
+    expire_in: 1 week
+
+prove:
+  stage: prove
+  script:
+    - docker build --target prove -t blood-droid:prove-$CI_COMMIT_SHORT_SHA .
+  after_script:
+    - docker image rm -f blood-droid:prove-$CI_COMMIT_SHORT_SHA >/dev/null 2>&1 || true
+
+release:
+  stage: release
+  # A newer push must never cancel an upload halfway.
+  interruptible: false
+  needs:
+    - build
+    - prove
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+/'
+  script:
+    - |
+      set -eu
+      TAG="${CI_COMMIT_TAG}"
+      # Run the built binary in the image's own base, whatever the runner host is.
+      VERSION_LINE=$(docker run --rm -i ubuntu:24.04 sh -c 'cat >/tmp/bd && chmod +x /tmp/bd && /tmp/bd --version' < build/blood-droid)
+      VERSION=$(echo "$VERSION_LINE" | awk '{print $2}')
+      if [ "$TAG" != "v${VERSION}" ]; then
+        echo "tag ${TAG} does not match blood-droid --version (${VERSION_LINE})" >&2
+        exit 1
+      fi
+      TARBALL="blood-droid-${TAG}-linux-x86_64.tar.gz"
+      STAGE="dist/stage"
+      rm -rf dist && mkdir -p "$STAGE"
+      bash bridge/build.sh --stage "$STAGE" build
+      if [ -f LICENSE ]; then cp LICENSE "$STAGE/"; fi
+      tar -C "$STAGE" -czf "dist/${TARBALL}" .
+      rm -rf "$STAGE"
+      (cd dist && sha256sum "${TARBALL}" > SHA256SUMS)
+
+      PKG_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/blood-droid/${TAG}"
+      curl --fail --silent --show-error \
+        --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+        --upload-file "dist/${TARBALL}" \
+        "${PKG_URL}/${TARBALL}"
+      curl --fail --silent --show-error \
+        --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+        --upload-file "dist/SHA256SUMS" \
+        "${PKG_URL}/SHA256SUMS"
+
+      PAYLOAD=$(cat <<EOF
+      {
+        "name": "blood-droid ${TAG}",
+        "tag_name": "${TAG}",
+        "description": "blood-droid ${TAG} Linux x86_64 release archive containing blood-droid, blood-droid-tear, blood-droid-bridge, blood-droid-bridge.rc, static Android x86_64/arm64 bridge binaries, scripts, examples, and documentation.",
+        "assets": {
+          "links": [
+            {
+              "name": "${TARBALL}",
+              "url": "${PKG_URL}/${TARBALL}",
+              "link_type": "package"
+            },
+            {
+              "name": "SHA256SUMS",
+              "url": "${PKG_URL}/SHA256SUMS",
+              "link_type": "other"
+            }
+          ]
+        }
+      }
+      EOF
+      )
+
+      STATUS=$(curl -sS -o /tmp/release_resp.json -w '%{http_code}' \
+        --request POST \
+        --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+        --header "Content-Type: application/json" \
+        --data "${PAYLOAD}" \
+        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases")
+      if [ "$STATUS" = "409" ]; then
+        # The release exists. Updating a release ignores assets, so each link is
+        # created or corrected through the release links API.
+        REL_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases/${TAG}"
+        curl --fail --silent --show-error \
+          --request PUT \
+          --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+          --header "Content-Type: application/json" \
+          --data "$(echo "$PAYLOAD" | jq -c '{name, description}')" \
+          "$REL_URL" >/dev/null
+        LINKS=$(curl --fail --silent --show-error \
+          --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+          "${REL_URL}/assets/links?per_page=100")
+        echo "$PAYLOAD" | jq -c '.assets.links[]' | while read -r LINK; do
+          ID=$(echo "$LINKS" | jq -r --argjson l "$LINK" '[.[] | select(.name == $l.name or .url == $l.url)][0].id // empty')
+          if [ -n "$ID" ]; then METHOD=PUT; URL="${REL_URL}/assets/links/${ID}"
+          else METHOD=POST; URL="${REL_URL}/assets/links"; fi
+          curl --fail --silent --show-error \
+            --request "$METHOD" \
+            --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+            --header "Content-Type: application/json" \
+            --data "$LINK" \
+            "$URL" >/dev/null || exit 1
+        done
+      elif [ "$STATUS" -lt 200 ] || [ "$STATUS" -ge 300 ]; then
+        cat /tmp/release_resp.json
+        exit 1
+      fi
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 30 days

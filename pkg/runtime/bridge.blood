@@ -1,0 +1,1003 @@
+// `droid_runtime`: Unix-socket bridge framing and JSON protocol codec.
+namespace droid_runtime
+
+pub const MAX_BRIDGE_LINE_BYTES: u64 = 65536
+const RECV_CHUNK_BYTES: u64 = 4096
+
+pub struct BridgeServer {
+    pub sock_path: str
+    priv listen_fd: i32
+    priv client_fd: i32
+    priv rx: LineBuf
+    priv accepted: u64
+}
+
+pub fn BridgeServer.new(sock_path: str) -> BridgeServer {
+    BridgeServer {
+        sock_path: sock_path.clone()
+        listen_fd: -1
+        client_fd: -1
+        rx: LineBuf.new()
+        accepted: 0
+    }
+}
+
+pub fn BridgeServer.is_connected(s: view BridgeServer) -> bool {
+    s.client_fd >= 0
+}
+
+/// The one fd to sleep on: the client once connected, else the listener. Never
+/// both, or a queued second connection would keep `poll` awake forever.
+pub fn BridgeServer.collect_poll_fds(s: view BridgeServer, mut out: Vec<i32>) {
+    if s.client_fd >= 0 {
+        out.push(s.client_fd)
+    } else if s.listen_fd >= 0 {
+        out.push(s.listen_fd)
+    }
+}
+
+/// Counts accepted clients, so a reconnect is visible even between two polls.
+pub fn BridgeServer.generation(s: view BridgeServer) -> u64 {
+    s.accepted
+}
+
+pub fn BridgeServer.bind(sock_path: str) -> BridgeServer needs { droid_sys.Sys } fails { ContainerError } {
+    let fd = try {
+        droid_sys.Sys.unix_listen(sock_path)?
+    } catch {
+        e => fail .Sys(e)
+    }
+    BridgeServer {
+        sock_path: sock_path.clone()
+        listen_fd: fd
+        client_fd: -1
+        rx: LineBuf.new()
+        accepted: 0
+    }
+}
+
+fn BridgeServer.reset_client(mut s: BridgeServer) needs { droid_sys.Sys } {
+    if s.client_fd >= 0 {
+        let _c = close_fd_quiet(s.client_fd)
+        s.client_fd = -1
+    }
+    s.rx.clear()
+}
+
+pub fn BridgeServer.poll_messages(mut s: BridgeServer, policy: FirewallPolicy) -> Vec<BridgeMsg> needs { droid_sys.Sys } fails { ContainerError } {
+    if s.listen_fd < 0 {
+        fail .Bridge("closed")
+    }
+    if s.client_fd < 0 {
+        let accepted = try {
+            droid_sys.Sys.unix_accept(s.listen_fd)?
+        } catch {
+            e => fail .Sys(e)
+        }
+        if accepted is .Some(cfd) {
+            s.client_fd = cfd
+            s.accepted += 1
+            s.rx.clear()
+        } else {
+            return []
+        }
+    }
+
+    let peer_closed = false
+    let chunks: u64 = 0
+    while chunks < 16 {
+        let readable = try {
+            droid_sys.Sys.poll_readable(s.client_fd, 0)?
+        } catch {
+            droid_sys.SysError.Again => break
+            _ => {
+                if s.client_fd >= 0 {
+                    let _c = close_fd_quiet(s.client_fd)
+                    s.client_fd = -1
+                }
+                peer_closed = true
+                break
+            }
+        }
+        if !readable {
+            break
+        }
+        let chunk = try {
+            droid_sys.Sys.recv_fds(s.client_fd, RECV_CHUNK_BYTES, 0)?
+        } catch {
+            droid_sys.SysError.Again => break
+            _ => {
+                if s.client_fd >= 0 {
+                    let _c = close_fd_quiet(s.client_fd)
+                    s.client_fd = -1
+                }
+                peer_closed = true
+                break
+            }
+        }
+        close_fds_quiet(chunk.fds.view_of())
+        if chunk.bytes.is_empty() {
+            break
+        }
+        push_rx_chunk(mut s.rx, chunk.bytes.view_of())
+        chunks += 1
+    }
+
+    let lines = take_complete_lines(mut s.rx)
+    let out: Vec<BridgeMsg> = []
+    for i in 0..lines.len() {
+        let decoded = decode_bridge_msg(lines[i])
+        if decoded is .Some(raw_msg) {
+            let filtered = Firewall.filter_incoming(policy, raw_msg)
+            if filtered is .Some(msg) {
+                match msg {
+                    .PermRequest { req_id, perm } => {
+                        let granted = Firewall.allows(policy, perm)
+                        let pname = Firewall.permission_name(perm)
+                        let reason = if granted { "allowed: $pname" } else { "denied by policy: $pname" }
+                        let reply = BridgeMsg.PermReply {
+                            req_id: req_id
+                            granted: granted
+                            reason: reason
+                        }
+                        out.push(.PermRequest { req_id: req_id, perm: perm })
+                        if s.client_fd >= 0 {
+                            let sent = try {
+                                send_msg_on_fd(s.client_fd, reply)?
+                                true
+                            } catch {
+                                _ => false
+                            }
+                            if !sent {
+                                let _c = close_fd_quiet(s.client_fd)
+                                s.client_fd = -1
+                                peer_closed = true
+                            }
+                        }
+                    }
+                    .Ping(seq) => {
+                        out.push(.Ping(seq))
+                        if s.client_fd >= 0 {
+                            let sent = try {
+                                send_msg_on_fd(s.client_fd, .Pong(seq))?
+                                true
+                            } catch {
+                                _ => false
+                            }
+                            if !sent {
+                                let _c = close_fd_quiet(s.client_fd)
+                                s.client_fd = -1
+                                peer_closed = true
+                            }
+                        }
+                    }
+                    other => {
+                        out.push(other)
+                    }
+                }
+            }
+        }
+    }
+    if peer_closed || s.client_fd < 0 {
+        s.reset_client()
+    }
+    out
+}
+
+pub fn BridgeServer.send(mut s: BridgeServer, msg: BridgeMsg) needs { droid_sys.Sys } fails { ContainerError } {
+    if s.client_fd < 0 {
+        fail .Bridge("closed")
+    }
+    try {
+        send_msg_on_fd(s.client_fd, msg)?
+    } catch {
+        e => {
+            s.reset_client()
+            fail e
+        }
+    }
+}
+
+pub fn BridgeServer.close(mut s: BridgeServer) needs { droid_sys.Sys } {
+    if s.client_fd >= 0 {
+        let _c = close_fd_quiet(s.client_fd)
+        s.client_fd = -1
+    }
+    if s.listen_fd >= 0 {
+        let _c = close_fd_quiet(s.listen_fd)
+        s.listen_fd = -1
+    }
+    s.rx.clear()
+}
+
+pub fn BridgeServer.feed(mut s: BridgeServer, policy: FirewallPolicy, data: [u8]) -> Vec<BridgeMsg> {
+    push_rx_chunk(mut s.rx, data)
+    let lines = take_complete_lines(mut s.rx)
+    let out: Vec<BridgeMsg> = []
+    for i in 0..lines.len() {
+        let decoded = decode_bridge_msg(lines[i])
+        if decoded is .Some(raw_msg) {
+            let filtered = Firewall.filter_incoming(policy, raw_msg)
+            if filtered is .Some(msg) {
+                out.push(msg)
+            }
+        }
+    }
+    out
+}
+
+pub struct BridgeClient {
+    pub sock_path: str
+    priv sock_fd: i32
+    priv rx: LineBuf
+}
+
+pub fn BridgeClient.new(sock_path: str) -> BridgeClient {
+    BridgeClient {
+        sock_path: sock_path.clone()
+        sock_fd: -1
+        rx: LineBuf.new()
+    }
+}
+
+pub fn BridgeClient.connect(sock_path: str) -> BridgeClient needs { droid_sys.Sys } fails { ContainerError } {
+    let fd = try {
+        droid_sys.Sys.unix_connect(sock_path)?
+    } catch {
+        e => fail .Sys(e)
+    }
+    BridgeClient {
+        sock_path: sock_path.clone()
+        sock_fd: fd
+        rx: LineBuf.new()
+    }
+}
+
+fn BridgeClient.reset_sock(mut s: BridgeClient) needs { droid_sys.Sys } {
+    if s.sock_fd >= 0 {
+        let _c = close_fd_quiet(s.sock_fd)
+        s.sock_fd = -1
+    }
+    s.rx.clear()
+}
+
+pub fn BridgeClient.send(mut s: BridgeClient, msg: BridgeMsg) needs { droid_sys.Sys } fails { ContainerError } {
+    if s.sock_fd < 0 {
+        fail .Bridge("closed")
+    }
+    try {
+        send_msg_on_fd(s.sock_fd, msg)?
+    } catch {
+        e => {
+            s.reset_sock()
+            fail e
+        }
+    }
+}
+
+pub fn BridgeClient.recv(mut s: BridgeClient, timeout_ms: i32) -> Option<BridgeMsg> needs { droid_sys.Sys } fails { ContainerError } {
+    if s.sock_fd < 0 {
+        fail .Bridge("closed")
+    }
+    while true {
+        match take_one_line(mut s.rx) {
+            .Line(line) => {
+                if decode_bridge_msg(line) is .Some(msg) {
+                    return .Some(msg)
+                }
+            }
+            .Invalid => ()
+            .NeedMore => break
+        }
+    }
+    let deadline: u64 = if timeout_ms > 0 {
+        droid_sys.Sys.now_ms() + timeout_ms.to_u64()
+    } else {
+        0
+    }
+    while true {
+        let wait_ms: i32 = if timeout_ms < 0 {
+            -1
+        } else if timeout_ms == 0 {
+            0
+        } else {
+            let now = droid_sys.Sys.now_ms()
+            if now >= deadline {
+                return .None
+            }
+            let rem = deadline - now
+            if rem > 2147483647 { 2147483647 } else { rem.to_i32() }
+        }
+        let readable = try {
+            droid_sys.Sys.poll_readable(s.sock_fd, wait_ms)?
+        } catch {
+            droid_sys.SysError.Again => {
+                if timeout_ms == 0 {
+                    return .None
+                }
+                continue
+            }
+            droid_sys.SysError.Closed => {
+                s.reset_sock()
+                fail .Bridge("closed")
+            }
+            e => {
+                s.reset_sock()
+                fail .Sys(e)
+            }
+        }
+        if !readable {
+            if timeout_ms >= 0 {
+                return .None
+            }
+            continue
+        }
+        let chunk = try {
+            droid_sys.Sys.recv_fds(s.sock_fd, RECV_CHUNK_BYTES, 0)?
+        } catch {
+            droid_sys.SysError.Again => {
+                if timeout_ms == 0 {
+                    return .None
+                }
+                continue
+            }
+            droid_sys.SysError.Closed => {
+                s.reset_sock()
+                fail .Bridge("closed")
+            }
+            e => {
+                s.reset_sock()
+                fail .Sys(e)
+            }
+        }
+        close_fds_quiet(chunk.fds.view_of())
+        if chunk.bytes.is_empty() {
+            if timeout_ms == 0 {
+                return .None
+            }
+            continue
+        }
+        push_rx_chunk(mut s.rx, chunk.bytes.view_of())
+        while true {
+            match take_one_line(mut s.rx) {
+                .Line(line) => {
+                    if decode_bridge_msg(line) is .Some(msg) {
+                        return .Some(msg)
+                    }
+                }
+                .Invalid => ()
+                .NeedMore => break
+            }
+        }
+        if timeout_ms == 0 {
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn BridgeClient.close(mut s: BridgeClient) needs { droid_sys.Sys } {
+    if s.sock_fd >= 0 {
+        let _c = close_fd_quiet(s.sock_fd)
+        s.sock_fd = -1
+    }
+    s.rx.clear()
+}
+
+pub fn BridgeClient.feed(mut s: BridgeClient, data: [u8]) -> Vec<BridgeMsg> {
+    push_rx_chunk(mut s.rx, data)
+    let lines = take_complete_lines(mut s.rx)
+    let out: Vec<BridgeMsg> = []
+    for i in 0..lines.len() {
+        let decoded = decode_bridge_msg(lines[i])
+        if decoded is .Some(msg) {
+            out.push(msg)
+        }
+    }
+    out
+}
+
+fn close_fd_quiet(fd: i32) -> bool needs { droid_sys.Sys } {
+    try {
+        droid_sys.Sys.close_fd(fd)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+fn close_fds_quiet(fds: [i32]) needs { droid_sys.Sys } {
+    for i in 0..fds.len() {
+        if fds[i] >= 0 {
+            let _c = close_fd_quiet(fds[i])
+        }
+    }
+}
+
+fn send_msg_on_fd(fd: i32, msg: BridgeMsg) needs { droid_sys.Sys } fails { ContainerError } {
+    let buf = frame_bridge_msg(msg)
+    let view = buf.view_of()
+    let total = view.len()
+    let sent: u64 = 0
+    let retries: u64 = 0
+    let empty_fds: Vec<i32> = []
+    while sent < total {
+        let was_busy = false
+        let n = try {
+            droid_sys.Sys.send_fds(fd, view[sent..total], empty_fds.view_of())?
+        } catch {
+            droid_sys.SysError.Again => {
+                retries += 1
+                if retries > 2000 {
+                    fail .Sys(.Again)
+                }
+                droid_sys.Sys.sleep_ms(1)
+                was_busy = true
+                0
+            }
+            droid_sys.SysError.Closed => fail .Bridge("closed")
+            e => fail .Sys(e)
+        }
+        if !was_busy {
+            if n == 0 {
+                fail .Bridge("closed")
+            }
+            sent += n
+            retries = 0
+        }
+    }
+}
+
+enum LinePop {
+    Line(str)
+    Invalid
+    NeedMore
+}
+
+/// Newline framing with a read cursor, so taking a line never moves the rest.
+struct LineBuf {
+    buf: std.bytes.Bytes
+    /// Start of the first line not yet taken.
+    pos: u64
+    /// Length of the unterminated line at the end of `buf`.
+    line_len: u64
+    discard: bool
+}
+
+const COMPACT_AT: u64 = 4096
+
+fn LineBuf.new() -> LineBuf {
+    LineBuf { buf: std.bytes.Bytes.new(), pos: 0, line_len: 0, discard: false }
+}
+
+fn LineBuf.clear(mut s: LineBuf) {
+    s.buf.clear()
+    s.pos = 0
+    s.line_len = 0
+    s.discard = false
+}
+
+fn LineBuf.compact(mut s: LineBuf) {
+    s.buf.consume(s.pos)
+    s.pos = 0
+}
+
+/// Appends a chunk a line at a time; a line over `MAX_BRIDGE_LINE_BYTES` is dropped whole.
+fn push_rx_chunk(mut rx: LineBuf, data: [u8]) {
+    let i: u64 = 0
+    while i < data.len() {
+        let nl = std.bytes.find_byte(data, i, data.len(), '\n')
+        let ended = nl < data.len()
+        if rx.discard {
+            rx.discard = !ended
+        } else if rx.line_len + (nl - i) > MAX_BRIDGE_LINE_BYTES {
+            rx.buf.truncate(rx.buf.len() - rx.line_len)
+            rx.line_len = 0
+            rx.discard = !ended
+        } else if ended {
+            rx.buf.push_bytes(data[i..nl + 1])
+            rx.line_len = 0
+        } else {
+            rx.buf.push_bytes(data[i..nl])
+            rx.line_len += nl - i
+        }
+        i = nl + 1
+    }
+}
+
+fn take_complete_lines(mut rx: LineBuf) -> Vec<str> {
+    let out: Vec<str> = []
+    while true {
+        match take_one_line(mut rx) {
+            .Line(line) => out.push(line)
+            .Invalid => ()
+            .NeedMore => break
+        }
+    }
+    out
+}
+
+fn take_one_line(mut rx: LineBuf) -> LinePop {
+    let view = rx.buf.view_of()
+    let nl = std.bytes.find_byte(view, rx.pos, view.len(), '\n')
+    if nl == view.len() {
+        rx.compact()
+        return .NeedMore
+    }
+    let out: LinePop = try {
+        .Line(std.text.from_utf8_slice(view[rx.pos..nl])?)
+    } catch {
+        std.Malformed { .. } => .Invalid
+    }
+    rx.pos = nl + 1
+    if rx.pos == rx.buf.len() || rx.pos >= COMPACT_AT {
+        rx.compact()
+    }
+    out
+}
+
+pub fn frame_bridge_msg(msg: BridgeMsg) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.new()
+    encode_bridge_msg_into(msg, mut buf)
+    buf.push_byte('\n')
+    buf
+}
+
+fn json_push_escaped(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: true, escape_non_ascii: false })
+}
+
+fn decode_permission(s: str) -> Option<Permission> {
+    if s == "camera" {
+        .Some(.Camera)
+    } else if s == "mic" {
+        .Some(.Mic)
+    } else if s == "gps" {
+        .Some(.Gps)
+    } else if s == "clipboard" {
+        .Some(.Clipboard)
+    } else if s == "contacts" {
+        .Some(.Contacts)
+    } else if s == "notifications" {
+        .Some(.Notifications)
+    } else {
+        .None
+    }
+}
+
+pub fn encode_bridge_msg(msg: BridgeMsg) -> str {
+    let out = std.bytes.Bytes.new()
+    encode_bridge_msg_into(msg, mut out)
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+fn encode_bridge_msg_into(msg: BridgeMsg, mut out: std.bytes.Bytes) {
+    match msg {
+        .Notice(n) => {
+            out.push_str("{\"t\":\"notice\",\"pkg\":")
+            json_push_escaped(mut out, n.package_id)
+            out.push_str(",\"title\":")
+            json_push_escaped(mut out, n.title)
+            out.push_str(",\"body\":")
+            json_push_escaped(mut out, n.body)
+            out.push_byte('}')
+        }
+        .LaunchIntent { req_id, package_id, activity, uri } => {
+            push_head(mut out, "launch", req_id)
+            push_package(mut out, package_id)
+            out.push_str(",\"activity\":")
+            json_push_escaped(mut out, activity)
+            out.push_str(",\"uri\":")
+            json_push_escaped(mut out, uri)
+            out.push_byte('}')
+        }
+        .ForceStop { req_id, package_id } => {
+            push_head(mut out, "force_stop", req_id)
+            push_package(mut out, package_id)
+            out.push_byte('}')
+        }
+        .UninstallPkg { req_id, package_id } => {
+            push_head(mut out, "uninstall_pkg", req_id)
+            push_package(mut out, package_id)
+            out.push_byte('}')
+        }
+        .ClearData { req_id, package_id } => {
+            push_head(mut out, "clear_data", req_id)
+            push_package(mut out, package_id)
+            out.push_byte('}')
+        }
+        .ShellExec { req_id, command, timeout_ms } => {
+            push_head(mut out, "shell_exec", req_id)
+            out.push_str(",\"command\":")
+            json_push_escaped(mut out, command)
+            out.push_str(",\"timeout_ms\":")
+            out.push_u64(timeout_ms.to_u64())
+            out.push_byte('}')
+        }
+        .UiDump { req_id } => {
+            push_head(mut out, "ui_dump", req_id)
+            out.push_byte('}')
+        }
+        .AppsReq { req_id } => {
+            push_head(mut out, "apps_req", req_id)
+            out.push_byte('}')
+        }
+        .CmdReply { req_id, ok, output, error } => {
+            push_head(mut out, "cmd_reply", req_id)
+            out.push_str(",\"ok\":")
+            out.push_str(if ok { "true" } else { "false" })
+            out.push_str(",\"output\":")
+            json_push_escaped(mut out, output)
+            out.push_str(",\"error\":")
+            json_push_escaped(mut out, error)
+            out.push_byte('}')
+        }
+        .ComposerRestart { count, pid, phase } => {
+            out.push_str("{\"t\":\"composer_restart\",\"count\":")
+            out.push_u64(count.to_u64())
+            out.push_str(",\"pid\":")
+            out.push_i64(pid.to_i64())
+            out.push_str(",\"phase\":")
+            json_push_escaped(mut out, phase)
+            out.push_byte('}')
+        }
+        .InstallApk { req_id, path, replace } => {
+            push_head(mut out, "install", req_id)
+            out.push_str(",\"path\":")
+            json_push_escaped(mut out, path)
+            out.push_str(",\"replace\":")
+            out.push_str(if replace { "true" } else { "false" })
+            out.push_byte('}')
+        }
+        .InstallReply { req_id, ok, package_id, error } => {
+            push_head(mut out, "install_reply", req_id)
+            out.push_str(",\"ok\":")
+            out.push_str(if ok { "true" } else { "false" })
+            push_package(mut out, package_id)
+            out.push_str(",\"error\":")
+            json_push_escaped(mut out, error)
+            out.push_byte('}')
+        }
+        .LogcatReq { req_id, lines, tag, pid } => {
+            push_head(mut out, "logcat", req_id)
+            out.push_str(",\"lines\":")
+            out.push_u64(lines.to_u64())
+            out.push_str(",\"tag\":")
+            json_push_escaped(mut out, tag)
+            out.push_str(",\"pid\":")
+            out.push_u64(pid.to_u64())
+            out.push_byte('}')
+        }
+        .LogcatReply { req_id, text } => {
+            push_head(mut out, "logcat_reply", req_id)
+            out.push_str(",\"text\":")
+            json_push_escaped(mut out, text)
+            out.push_byte('}')
+        }
+        .InputEvent { req_id, kind, x1, y1, x2, y2, text, keycode, duration_ms } => {
+            push_head(mut out, "input_event", req_id)
+            out.push_str(",\"kind\":")
+            json_push_escaped(mut out, kind)
+            out.push_str(",\"x1\":")
+            out.push_i64(x1.to_i64())
+            out.push_str(",\"y1\":")
+            out.push_i64(y1.to_i64())
+            out.push_str(",\"x2\":")
+            out.push_i64(x2.to_i64())
+            out.push_str(",\"y2\":")
+            out.push_i64(y2.to_i64())
+            out.push_str(",\"text\":")
+            json_push_escaped(mut out, text)
+            out.push_str(",\"keycode\":")
+            out.push_u64(keycode.to_u64())
+            out.push_str(",\"duration_ms\":")
+            out.push_u64(duration_ms.to_u64())
+            out.push_byte('}')
+        }
+        .CaptureReq { req_id, path } => {
+            out.push_str("{\"t\":\"capture_req\",\"req_id\":")
+            out.push_u64(req_id)
+            out.push_str(",\"path\":")
+            json_push_escaped(mut out, path)
+            out.push_byte('}')
+        }
+        .CaptureReply { req_id, ok, error } => {
+            out.push_str("{\"t\":\"capture_reply\",\"req_id\":")
+            out.push_u64(req_id)
+            out.push_str(",\"ok\":")
+            out.push_str(if ok { "true" } else { "false" })
+            out.push_str(",\"error\":")
+            json_push_escaped(mut out, error)
+            out.push_byte('}')
+        }
+        .AppList(apps) => {
+            out.push_str("{\"t\":\"apps\",\"items\":[")
+            for i in 0..apps.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                let a = apps[i]
+                out.push_str("{\"pkg\":")
+                json_push_escaped(mut out, a.package_id)
+                out.push_str(",\"label\":")
+                json_push_escaped(mut out, a.label)
+                out.push_str(",\"activity\":")
+                json_push_escaped(mut out, a.activity)
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+        }
+        .PermRequest { req_id, perm } => {
+            out.push_str("{\"t\":\"perm_req\",\"req_id\":")
+            out.push_u64(req_id)
+            out.push_str(",\"perm\":")
+            json_push_escaped(mut out, Firewall.permission_name(perm))
+            out.push_byte('}')
+        }
+        .PermReply { req_id, granted, reason } => {
+            out.push_str("{\"t\":\"perm_reply\",\"req_id\":")
+            out.push_u64(req_id)
+            out.push_str(",\"granted\":")
+            out.push_str(if granted { "true" } else { "false" })
+            out.push_str(",\"reason\":")
+            json_push_escaped(mut out, reason)
+            out.push_byte('}')
+        }
+        .ClipboardSync { text, req_id } => {
+            push_head(mut out, "clipboard", req_id)
+            out.push_str(",\"text\":")
+            json_push_escaped(mut out, text)
+            out.push_byte('}')
+        }
+        .PolicySync { camera, mic, gps, clipboard, contacts, notifications } => {
+            out.push_str("{\"t\":\"policy_sync\",\"camera\":")
+            out.push_str(if camera { "true" } else { "false" })
+            out.push_str(",\"mic\":")
+            out.push_str(if mic { "true" } else { "false" })
+            out.push_str(",\"gps\":")
+            out.push_str(if gps { "true" } else { "false" })
+            out.push_str(",\"clipboard\":")
+            out.push_str(if clipboard { "true" } else { "false" })
+            out.push_str(",\"contacts\":")
+            out.push_str(if contacts { "true" } else { "false" })
+            out.push_str(",\"notifications\":")
+            out.push_str(if notifications { "true" } else { "false" })
+            out.push_byte('}')
+        }
+        .PolicyApplied { ok, error } => {
+            out.push_str("{\"t\":\"policy_applied\",\"ok\":")
+            out.push_str(if ok { "true" } else { "false" })
+            out.push_str(",\"error\":")
+            json_push_escaped(mut out, error)
+            out.push_byte('}')
+        }
+        .Ping(seq) => {
+            out.push_str("{\"t\":\"ping\",\"seq\":")
+            out.push_u64(seq)
+            out.push_byte('}')
+        }
+        .Pong(seq) => {
+            out.push_str("{\"t\":\"pong\",\"seq\":")
+            out.push_u64(seq)
+            out.push_byte('}')
+        }
+    }
+}
+
+/// `{"t":"<kind>","req_id":<n>`, left open for the caller's fields.
+fn push_head(mut out: std.bytes.Bytes, kind: str, req_id: u64) {
+    out.push_str("{\"t\":")
+    json_push_escaped(mut out, kind)
+    out.push_str(",\"req_id\":")
+    out.push_u64(req_id)
+}
+
+/// Both spellings: `pkg` for the shipped guest bridge, `package` for protocol v2.1.
+fn push_package(mut out: std.bytes.Bytes, package_id: str) {
+    out.push_str(",\"pkg\":")
+    json_push_escaped(mut out, package_id)
+    out.push_str(",\"package\":")
+    json_push_escaped(mut out, package_id)
+}
+
+fn json_opt_package(cur: std.json.Cursor) -> Option<str> {
+    if json_opt_str(cur, "package") is .Some(p) {
+        .Some(p.clone())
+    } else {
+        json_opt_str(cur, "pkg")
+    }
+}
+
+/// Guest integers are untrusted: clamp before narrowing, so none can trap.
+fn clamp_u32(v: u64) -> u32 {
+    std.num.min(v, 4294967295).to_u32()
+}
+
+fn clamp_i32(v: i64) -> i32 {
+    std.num.clamp(v, -2147483648, 2147483647).to_i32()
+}
+
+pub fn decode_bridge_msg(line: str) -> Option<BridgeMsg> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let kind = try {
+        cur.field("t")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let req_id = json_opt_u64(cur, "req_id")
+    if kind == "ping" {
+        let seq = try { cur.field("seq")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
+        .Some(.Ping(seq))
+    } else if kind == "pong" {
+        let seq = try { cur.field("seq")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
+        .Some(.Pong(seq))
+    } else if kind == "policy_applied" {
+        let ok = try { cur.field("ok")?.as_bool()? } catch { std.json.Bad { .. } => return .None }
+        let error = json_opt_str(cur, "error") ?? ""
+        .Some(.PolicyApplied { ok: ok, error: error })
+    } else if kind == "policy_sync" {
+        let camera = json_opt_bool(cur, "camera", false)
+        let mic = json_opt_bool(cur, "mic", false)
+        let gps = json_opt_bool(cur, "gps", false)
+        let clipboard = json_opt_bool(cur, "clipboard", false)
+        let contacts = json_opt_bool(cur, "contacts", false)
+        let notifications = json_opt_bool(cur, "notifications", true)
+        .Some(.PolicySync { camera: camera, mic: mic, gps: gps, clipboard: clipboard, contacts: contacts, notifications: notifications })
+    } else if kind == "clipboard" || kind == "clipboard_sync" {
+        let text = try { cur.field("text")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+        .Some(.ClipboardSync { text: text, req_id: req_id })
+    } else if kind == "perm_req" || kind == "perm_request" {
+        let req_id = try { cur.field("req_id")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
+        let pstr = try { cur.field("perm")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+        let perm = decode_permission(pstr) ?? return .None
+        .Some(.PermRequest { req_id: req_id, perm: perm })
+    } else if kind == "perm_reply" {
+        let req_id = try { cur.field("req_id")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
+        let granted = try { cur.field("granted")?.as_bool()? } catch { std.json.Bad { .. } => return .None }
+        let reason = json_opt_str(cur, "reason") ?? ""
+        .Some(.PermReply { req_id: req_id, granted: granted, reason: reason })
+    } else if kind == "launch" || kind == "launch_intent" {
+        let pkg = json_opt_package(cur) ?? return .None
+        let activity = json_opt_str(cur, "activity") ?? ""
+        let uri = json_opt_str(cur, "uri") ?? ""
+        .Some(.LaunchIntent { req_id: req_id, package_id: pkg, activity: activity, uri: uri })
+    } else if kind == "force_stop" {
+        let pkg = json_opt_package(cur) ?? return .None
+        .Some(.ForceStop { req_id: req_id, package_id: pkg })
+    } else if kind == "uninstall_pkg" {
+        let pkg = json_opt_package(cur) ?? return .None
+        .Some(.UninstallPkg { req_id: req_id, package_id: pkg })
+    } else if kind == "clear_data" {
+        let pkg = json_opt_package(cur) ?? return .None
+        .Some(.ClearData { req_id: req_id, package_id: pkg })
+    } else if kind == "shell_exec" {
+        let command = json_opt_str(cur, "command") ?? return .None
+        .Some(.ShellExec { req_id: req_id, command: command, timeout_ms: clamp_u32(json_opt_u64(cur, "timeout_ms")) })
+    } else if kind == "ui_dump" {
+        .Some(.UiDump { req_id: req_id })
+    } else if kind == "apps_req" {
+        .Some(.AppsReq { req_id: req_id })
+    } else if kind == "cmd_reply" {
+        let ok = try { cur.field("ok")?.as_bool()? } catch { std.json.Bad { .. } => return .None }
+        let output = json_opt_str(cur, "output") ?? ""
+        let error = json_opt_str(cur, "error") ?? ""
+        .Some(.CmdReply { req_id: req_id, ok: ok, output: output, error: error })
+    } else if kind == "composer_restart" {
+        let count = clamp_u32(json_opt_u64(cur, "count"))
+        let pid = clamp_i32(json_opt_i64(cur, "pid"))
+        let phase = json_opt_str(cur, "phase") ?? ""
+        .Some(.ComposerRestart { count: count, pid: pid, phase: phase })
+    } else if kind == "install" || kind == "install_apk" {
+        let path = try { cur.field("path")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+        let replace = try { cur.field("replace")?.as_bool()? } catch { std.json.Bad { .. } => false }
+        .Some(.InstallApk { req_id: req_id, path: path, replace: replace })
+    } else if kind == "install_reply" {
+        let ok = try { cur.field("ok")?.as_bool()? } catch { std.json.Bad { .. } => return .None }
+        let pkg = json_opt_package(cur) ?? ""
+        let error = json_opt_str(cur, "error") ?? ""
+        .Some(.InstallReply { req_id: req_id, ok: ok, package_id: pkg, error: error })
+    } else if kind == "logcat" || kind == "logcat_req" {
+        let lines = try { cur.field("lines")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
+        let tag = json_opt_str(cur, "tag") ?? ""
+        .Some(.LogcatReq { req_id: req_id, lines: clamp_u32(lines), tag: tag, pid: clamp_u32(json_opt_u64(cur, "pid")) })
+    } else if kind == "logcat_reply" {
+        let text = try { cur.field("text")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+        .Some(.LogcatReply { req_id: req_id, text: text })
+    } else if kind == "input_event" {
+        let ekind = try { cur.field("kind")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+        let x1 = clamp_i32(json_opt_i64(cur, "x1"))
+        let y1 = clamp_i32(json_opt_i64(cur, "y1"))
+        let x2 = clamp_i32(json_opt_i64(cur, "x2"))
+        let y2 = clamp_i32(json_opt_i64(cur, "y2"))
+        let text = json_opt_str(cur, "text") ?? ""
+        let keycode = clamp_u32(json_opt_u64(cur, "keycode"))
+        let duration_ms: u32 = try { clamp_u32(cur.field("duration_ms")?.as_u64()?) } catch { std.json.Bad { .. } => 200 }
+        .Some(.InputEvent { req_id: req_id, kind: ekind, x1: x1, y1: y1, x2: x2, y2: y2, text: text, keycode: keycode, duration_ms: duration_ms })
+    } else if kind == "capture_req" {
+        let path = try { cur.field("path")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+        .Some(.CaptureReq { req_id: req_id, path: path })
+    } else if kind == "capture_reply" {
+        let ok = try { cur.field("ok")?.as_bool()? } catch { std.json.Bad { .. } => return .None }
+        let error = json_opt_str(cur, "error") ?? ""
+        .Some(.CaptureReply { req_id: req_id, ok: ok, error: error })
+    } else if kind == "notice" {
+        let pkg = json_opt_package(cur) ?? ""
+        let title = json_opt_str(cur, "title") ?? ""
+        let body = json_opt_str(cur, "body") ?? ""
+        .Some(.Notice(BridgeNotice {
+            package_id: pkg
+            title: title
+            body: body
+        }))
+    } else if kind == "apps" || kind == "app_list" {
+        let items = try {
+            cur.field("items")?
+        } catch {
+            std.json.Bad { .. } => try { cur.field("apps")? } catch { std.json.Bad { .. } => return .None }
+        }
+        let apps: Vec<AndroidApp> = []
+        while apps.len() < MAX_APP_LIST_LEN {
+            let elem = try {
+                items.next_elem()?
+            } catch {
+                std.json.Bad { .. } => return .None
+            }
+            if elem is .Some(item) {
+                let pkg = json_opt_package(item) ?? return .None
+                let label = json_opt_str(item, "label") ?? ""
+                let activity = json_opt_str(item, "activity") ?? ""
+                apps.push(AndroidApp {
+                    package_id: pkg
+                    label: label
+                    activity: activity
+                })
+            } else {
+                break
+            }
+        }
+        .Some(.AppList(apps))
+    } else {
+        .None
+    }
+}
+
+fn json_opt_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    try {
+        .Some(cur.field(key)?.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+fn json_opt_bool(cur: std.json.Cursor, key: str, fallback: bool) -> bool {
+    try {
+        cur.field(key)?.as_bool()?
+    } catch {
+        std.json.Bad { .. } => fallback
+    }
+}
+
+fn json_opt_u64(cur: std.json.Cursor, key: str) -> u64 {
+    try {
+        cur.field(key)?.as_u64()?
+    } catch {
+        std.json.Bad { .. } => 0
+    }
+}
+
+fn json_opt_i64(cur: std.json.Cursor, key: str) -> i64 {
+    try {
+        cur.field(key)?.as_i64()?
+    } catch {
+        std.json.Bad { .. } => 0
+    }
+}

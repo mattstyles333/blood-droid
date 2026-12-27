@@ -1,0 +1,14 @@
+# Kept out of the build context; every source and doc file stays in.
+.git
+.claude
+build
+bridge/build
+examples/demo-apk/build
+tmp*
+**/*.log
+**/*.sqsh
+**/*.img
+**/*.zip
+**/.DS_Store
+**/__pycache__
+**/*.pyc

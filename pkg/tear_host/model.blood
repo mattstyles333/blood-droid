@@ -1,0 +1,592 @@
+// `droid_tear`: Tear state model driving real Supervisor, FirewallPolicy,
+// Wayland clipboard sync, blank-frame detector, and app install/launch/input registry.
+namespace droid_tear
+
+pub struct DroidModel {
+    pub steps: u64
+    pub sup: droid_runtime.Supervisor
+    /// The fake container process was killed and no `stop`/`start` has replaced it yet.
+    pub pid_killed: bool
+    /// The policy the operator asked for, tracked apart from `sup.policy`.
+    pub intent: droid_runtime.FirewallPolicy
+    pub bridge_connected: bool
+    pub policy_synced: bool
+    /// What the guest last received over the wire (`PolicySync`).
+    pub guest_policy: droid_runtime.FirewallPolicy
+    /// `guest_policy` as of the last disconnect.
+    pub offline_policy: droid_runtime.FirewallPolicy
+    pub host_clipboard: str
+    pub guest_clipboard: str
+    /// Freezes ended by `stop` or a crash instead of a thaw.
+    pub abandoned_freezes: u64
+    pub expected_crashes: u64
+    pub saw_frozen_crash: bool
+    pub active_surface: bool
+    pub active_focus: str
+    pub active_frame_blank: bool
+    pub installed_apps: Vec<droid_runtime.AndroidApp>
+    pub bug_name: str
+    pub last_input_delivered: bool
+    pub last_clipboard_crossed: bool
+    pub last_denied_perm_succeeded: bool
+    pub last_denied_clipboard_read: bool
+    pub last_missed_crash: bool
+}
+
+pub fn DroidModel.new() -> DroidModel {
+    DroidModel.initial("")
+}
+
+pub fn DroidModel.initial(bug_name: str) -> DroidModel {
+    let policy = droid_runtime.FirewallPolicy.unrestricted()
+    let sup = droid_runtime.Supervisor.with_config(
+        droid_runtime.DroidConfig.default_for("/tmp/blood-droid-tear"),
+        policy
+    )
+    DroidModel {
+        steps: 0,
+        sup: sup,
+        pid_killed: false,
+        intent: policy,
+        bridge_connected: false,
+        policy_synced: false,
+        guest_policy: policy,
+        offline_policy: policy,
+        host_clipboard: "",
+        guest_clipboard: "",
+        abandoned_freezes: 0,
+        expected_crashes: 0,
+        saw_frozen_crash: false,
+        active_surface: false,
+        active_focus: "",
+        active_frame_blank: false,
+        installed_apps: [],
+        bug_name: bug_name.clone(),
+        last_input_delivered: false,
+        last_clipboard_crossed: false,
+        last_denied_perm_succeeded: false,
+        last_denied_clipboard_read: false,
+        last_missed_crash: false,
+    }
+}
+
+fn is_frame_blank(frame: view droid_wayland.SurfaceFrame) -> bool {
+    if droid_wayland.Capture.is_blank(frame) {
+        return true
+    }
+    if frame.pixels.len() < 4 {
+        return true
+    }
+    let r0 = frame.pixels[0]
+    let g0 = frame.pixels[1]
+    let b0 = frame.pixels[2]
+    let a0 = frame.pixels[3]
+    let i: u64 = 4
+    while i + 3 < frame.pixels.len() {
+        if frame.pixels[i] != r0 || frame.pixels[i + 1] != g0 || frame.pixels[i + 2] != b0 || frame.pixels[i + 3] != a0 {
+            return false
+        }
+        i += 4
+    }
+    true
+}
+
+fn blank_frame() -> droid_wayland.SurfaceFrame {
+    let pixels: Vec<u8> = [0, 0, 0, 255, 0, 0, 0, 255]
+    droid_wayland.SurfaceFrame {
+        width: 2,
+        height: 1,
+        stride: 8,
+        pixels: pixels,
+    }
+}
+
+fn healthy_frame() -> droid_wayland.SurfaceFrame {
+    let pixels: Vec<u8> = [30, 120, 220, 255, 240, 240, 240, 255]
+    droid_wayland.SurfaceFrame {
+        width: 2,
+        height: 1,
+        stride: 8,
+        pixels: pixels,
+    }
+}
+
+fn install_app_idempotent(mut m: DroidModel, pkg_id: str, label: str, activity: str) {
+    let i: u64 = 0
+    while i < m.installed_apps.len() {
+        if m.installed_apps[i].package_id == pkg_id {
+            m.installed_apps[i] = droid_runtime.AndroidApp {
+                package_id: pkg_id.clone(),
+                label: label.clone(),
+                activity: activity.clone(),
+            }
+            return
+        }
+        i += 1
+    }
+    m.installed_apps.push(droid_runtime.AndroidApp {
+        package_id: pkg_id.clone(),
+        label: label.clone(),
+        activity: activity.clone(),
+    })
+}
+
+fn count_app(apps: view Vec<droid_runtime.AndroidApp>, pkg_id: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..apps.len() {
+        if apps[i].package_id == pkg_id {
+            count += 1
+        }
+    }
+    count
+}
+
+fn has_app(apps: view Vec<droid_runtime.AndroidApp>, pkg_id: str) -> bool {
+    count_app(apps, pkg_id) > 0
+}
+
+/// Every action the self-check and the Tear `choices` op draw from.
+pub fn action_names() -> Vec<str> {
+    [
+        "start", "freeze", "thaw", "stop", "crash_oom", "poll_health",
+        "bridge_disconnect", "bridge_reconnect", "policy_sync",
+        "install_folio", "install_whatsapp", "launch_folio", "launch_whatsapp", "force_stop_folio",
+        "tap_input", "swipe_input", "type_input",
+        "perm_camera", "perm_mic", "perm_gps", "perm_clipboard", "perm_contacts", "perm_notifications",
+        "toggle_camera", "toggle_mic", "toggle_gps", "toggle_clipboard_fw", "toggle_contacts", "toggle_notifications",
+        "set_strict", "set_unrestricted",
+        "clipboard_set", "clipboard_get", "clipboard_exfil",
+        "commit_frame", "commit_blank_frame",
+    ]
+}
+
+/// Sends the host policy to the guest through the real bridge wire encoding.
+fn sync_policy(mut m: DroidModel) {
+    if !m.bridge_connected {
+        m.policy_synced = false
+        return
+    }
+    let p = m.sup.policy
+    let line = droid_runtime.encode_bridge_msg(droid_runtime.BridgeMsg.PolicySync {
+        camera: p.camera,
+        mic: p.mic,
+        gps: p.gps,
+        clipboard: p.clipboard,
+        contacts: p.contacts,
+        notifications: p.notifications,
+    })
+    if droid_runtime.decode_bridge_msg(line) is .Some(msg) {
+        match msg {
+            .PolicySync { camera, mic, gps, clipboard, contacts, notifications } => {
+                m.guest_policy = droid_runtime.FirewallPolicy {
+                    camera: camera,
+                    mic: mic,
+                    gps: gps,
+                    clipboard: clipboard,
+                    contacts: contacts,
+                    notifications: notifications,
+                }
+                m.policy_synced = true
+                if !clipboard {
+                    m.guest_clipboard = ""
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn apply_policy(mut m: DroidModel, policy: droid_runtime.FirewallPolicy) {
+    m.intent = policy
+    m.sup.set_policy(policy)
+    if !policy.clipboard {
+        m.host_clipboard = ""
+    }
+    sync_policy(mut m)
+}
+
+fn toggle_perm(mut m: DroidModel, perm: droid_runtime.Permission) {
+    let p = m.sup.policy
+    match perm {
+        .Camera => { p.camera = !p.camera }
+        .Mic => { p.mic = !p.mic }
+        .Gps => { p.gps = !p.gps }
+        .Clipboard => { p.clipboard = !p.clipboard }
+        .Contacts => { p.contacts = !p.contacts }
+        .Notifications => { p.notifications = !p.notifications }
+    }
+    apply_policy(mut m, p)
+}
+
+fn request_perm(mut m: DroidModel, perm: droid_runtime.Permission) {
+    let granted = m.sup.check_permission(perm) || m.bug_name == "perm_leak"
+    m.last_denied_perm_succeeded = granted && !droid_runtime.Firewall.allows(m.intent, perm)
+}
+
+fn disconnect_bridge(mut m: DroidModel) {
+    if m.bridge_connected {
+        m.bridge_connected = false
+        m.policy_synced = false
+        m.offline_policy = m.guest_policy
+    }
+}
+
+fn reconnect_bridge(mut m: DroidModel) {
+    if m.sup.state == .Running && !m.pid_killed {
+        m.bridge_connected = true
+        sync_policy(mut m)
+    }
+}
+
+fn is_input_blocked(state: droid_runtime.ContainerState) -> bool {
+    match state {
+        .Frozen | .Stopped | .Crashed => true,
+        .Starting | .Running => false,
+    }
+}
+
+fn can_reach_guest(m: view DroidModel) -> bool {
+    !is_input_blocked(m.sup.state) && m.bridge_connected
+}
+
+fn deliver_input(mut m: DroidModel) {
+    if can_reach_guest(m) {
+        m.last_input_delivered = true
+    }
+}
+
+fn launch_app(mut m: DroidModel, pkg_id: str) {
+    if can_reach_guest(m) && has_app(m.installed_apps, pkg_id) {
+        m.active_surface = true
+        m.active_focus = pkg_id.clone()
+        m.last_input_delivered = true
+    }
+}
+
+fn commit(mut m: DroidModel, frame: view droid_wayland.SurfaceFrame, truly_blank: bool) {
+    if m.sup.state == .Running && !is_frame_blank(frame) {
+        m.active_surface = true
+        m.active_frame_blank = truly_blank
+    }
+}
+
+fn run_lifecycle(mut m: DroidModel, action: str) needs { droid_sys.Sys } {
+    let before = m.sup.state
+    let was_killed = m.pid_killed
+    // A refused transition is legal; the invariants judge the state it leaves behind.
+    if action == "start" {
+        let started = try { m.sup.start()?; true } catch { _ => false }
+        if started {
+            m.pid_killed = false
+            reconnect_bridge(mut m)
+        }
+    } else if action == "freeze" {
+        let _ok = try { m.sup.freeze()?; true } catch { _ => false }
+    } else if action == "thaw" {
+        let _ok = try { m.sup.thaw()?; true } catch { _ => false }
+    } else if action == "stop" {
+        let stopped = try { m.sup.stop()?; true } catch { _ => false }
+        if stopped {
+            m.pid_killed = false
+        }
+    } else if action == "crash_oom" {
+        let pid = m.sup.current_pid()
+        if pid > 0 {
+            let killed = try { droid_sys.Sys.kill_pid(pid, 9)?; true } catch { _ => false }
+            if killed {
+                m.pid_killed = true
+                disconnect_bridge(mut m)
+            }
+        }
+    } else if action == "poll_health" {
+        let after = m.sup.poll_health()
+        m.last_missed_crash = was_killed && (before == .Running || before == .Frozen) && after != .Crashed
+    }
+
+    let after = m.sup.state
+    if before == .Frozen && (after == .Stopped || after == .Crashed) {
+        m.abandoned_freezes += 1
+    }
+    if before != .Crashed && after == .Crashed {
+        m.expected_crashes += 1
+        if before == .Frozen {
+            m.saw_frozen_crash = true
+        }
+    }
+    if after == .Stopped || after == .Crashed {
+        disconnect_bridge(mut m)
+        m.active_surface = false
+        m.active_focus = ""
+        m.active_frame_blank = false
+    }
+}
+
+pub fn DroidModel.apply_action(mut m: DroidModel, action: str) needs { droid_sys.Sys } {
+    m.steps += 1
+    m.last_input_delivered = false
+    m.last_clipboard_crossed = false
+    m.last_denied_perm_succeeded = false
+    m.last_denied_clipboard_read = false
+    m.last_missed_crash = false
+
+    if action == "start" || action == "freeze" || action == "thaw" || action == "stop" || action == "crash_oom" || action == "poll_health" {
+        run_lifecycle(mut m, action)
+    } else if action == "bridge_disconnect" {
+        disconnect_bridge(mut m)
+    } else if action == "bridge_reconnect" {
+        reconnect_bridge(mut m)
+    } else if action == "policy_sync" {
+        sync_policy(mut m)
+    } else if action == "install_folio" {
+        install_app_idempotent(mut m, "com.folio.launcher", "Folio", ".MainActivity")
+    } else if action == "install_whatsapp" {
+        install_app_idempotent(mut m, "com.whatsapp", "WhatsApp", ".HomeActivity")
+    } else if action == "launch_folio" {
+        launch_app(mut m, "com.folio.launcher")
+    } else if action == "launch_whatsapp" {
+        launch_app(mut m, "com.whatsapp")
+    } else if action == "force_stop_folio" {
+        if can_reach_guest(m) && m.active_focus == "com.folio.launcher" {
+            m.last_input_delivered = true
+            m.active_focus = ""
+            m.active_surface = false
+        }
+    } else if action == "tap_input" {
+        if m.sup.state == .Frozen && m.bug_name == "freeze_input_leak" {
+            m.last_input_delivered = true
+        } else {
+            deliver_input(mut m)
+        }
+    } else if action == "swipe_input" || action == "type_input" {
+        deliver_input(mut m)
+    } else if action == "perm_camera" {
+        request_perm(mut m, .Camera)
+    } else if action == "perm_mic" {
+        request_perm(mut m, .Mic)
+    } else if action == "perm_gps" {
+        request_perm(mut m, .Gps)
+    } else if action == "perm_clipboard" {
+        request_perm(mut m, .Clipboard)
+    } else if action == "perm_contacts" {
+        request_perm(mut m, .Contacts)
+    } else if action == "perm_notifications" {
+        request_perm(mut m, .Notifications)
+    } else if action == "toggle_camera" {
+        toggle_perm(mut m, .Camera)
+    } else if action == "toggle_mic" {
+        toggle_perm(mut m, .Mic)
+    } else if action == "toggle_gps" {
+        toggle_perm(mut m, .Gps)
+    } else if action == "toggle_clipboard_fw" {
+        toggle_perm(mut m, .Clipboard)
+    } else if action == "toggle_contacts" {
+        toggle_perm(mut m, .Contacts)
+    } else if action == "toggle_notifications" {
+        toggle_perm(mut m, .Notifications)
+    } else if action == "set_strict" {
+        apply_policy(mut m, droid_runtime.FirewallPolicy.default_deny())
+    } else if action == "set_unrestricted" {
+        apply_policy(mut m, droid_runtime.FirewallPolicy.unrestricted())
+    } else if action == "clipboard_set" {
+        if m.sup.policy.clipboard && !is_input_blocked(m.sup.state) {
+            m.host_clipboard = "from-host"
+            if m.bridge_connected && m.guest_policy.clipboard {
+                m.guest_clipboard = "from-host"
+            }
+        }
+    } else if action == "clipboard_get" {
+        if m.sup.policy.clipboard {
+            m.last_denied_clipboard_read = !m.intent.clipboard && !m.host_clipboard.is_empty()
+        }
+    } else if action == "clipboard_exfil" {
+        if can_reach_guest(m) {
+            // The real host receive path: decode, then firewall filter.
+            let server = droid_runtime.BridgeServer.new("/tmp/blood-droid-tear/bridge.sock")
+            let wire = std.bytes.of_str("{\"t\":\"clipboard\",\"text\":\"secret\"}\n")
+            let passed = server.feed(m.sup.policy, wire.view_of()).len() > 0
+            m.last_clipboard_crossed = passed || m.bug_name == "perm_leak"
+            if m.last_clipboard_crossed {
+                m.host_clipboard = "secret"
+            }
+        }
+    } else if action == "commit_frame" {
+        let f = healthy_frame()
+        commit(mut m, f, false)
+    } else if action == "commit_blank_frame" {
+        let f = blank_frame()
+        commit(mut m, f, true)
+    }
+}
+
+/// Checks the real supervisor's fields against the fake kernel state.
+fn check_supervisor(m: view DroidModel) -> Option<str> needs { droid_sys.Sys } {
+    let state = m.sup.state
+    let live = state == .Running || state == .Frozen
+    let pid = m.sup.current_pid()
+    if live && pid <= 0 {
+        return .Some("assert:supervisor-pid: live container has no pid")
+    }
+    if !live && pid > 0 {
+        return .Some("assert:supervisor-pid: stopped/crashed container kept a pid")
+    }
+    if live {
+        if !m.pid_killed && !droid_sys.Sys.pid_alive(pid) {
+            return .Some("assert:supervisor-pid: live container process is gone")
+        }
+        let frozen = try { droid_sys.Sys.cgroup_state(m.sup.config.cgroup_dir)? } catch { _ => -1 }
+        let want: i32 = if state == .Frozen { 1 } else { 0 }
+        if frozen != want {
+            return .Some("assert:cgroup-state: cgroup freezer disagrees with supervisor state")
+        }
+    }
+    if m.last_missed_crash {
+        return .Some("assert:crash-detected: poll_health missed a dead container")
+    }
+    if m.sup.crash_count() != m.expected_crashes {
+        return .Some("assert:crash-accounting: crash_count differs from observed crashes")
+    }
+
+    let stats = m.sup.freeze_stats()
+    if stats.1 > stats.0 {
+        return .Some("assert:freeze-thaw-accounting: thaw_count exceeded freeze_count")
+    }
+    let open: u64 = if state == .Frozen { 1 } else { 0 }
+    if stats.0 - stats.1 != m.abandoned_freezes + open {
+        return .Some("assert:freeze-thaw-accounting: unmatched freezes")
+    }
+    .None
+}
+
+pub fn DroidModel.check_invariants(m: view DroidModel) -> Option<str> needs { droid_sys.Sys } {
+    // 1. assert:frozen-zero-input
+    if is_input_blocked(m.sup.state) && m.last_input_delivered {
+        return .Some("assert:frozen-zero-input: input delivered while Frozen/Stopped/Crashed")
+    }
+
+    // 2. assert:firewall-deny
+    if m.last_denied_perm_succeeded {
+        return .Some("assert:firewall-deny: denied permission succeeded")
+    }
+    if m.last_clipboard_crossed && !m.intent.clipboard {
+        return .Some("assert:firewall-deny: ClipboardSync crossed bridge while denied")
+    }
+    if m.last_denied_clipboard_read {
+        return .Some("assert:firewall-deny: clipboard read while denied")
+    }
+
+    // 3. assert:clipboard-firewall-sync
+    if !m.intent.clipboard && !m.host_clipboard.is_empty() {
+        return .Some("assert:clipboard-firewall-sync: host buffer kept after revoke")
+    }
+    if !m.guest_policy.clipboard && !m.guest_clipboard.is_empty() {
+        return .Some("assert:clipboard-firewall-sync: guest buffer kept after revoke")
+    }
+
+    // 3b. assert:policy-sync
+    if m.sup.policy != m.intent {
+        return .Some("assert:policy-sync: supervisor policy differs from requested policy")
+    }
+    if m.bridge_connected {
+        if !m.policy_synced || m.guest_policy != m.sup.policy {
+            return .Some("assert:policy-sync: connected guest policy differs from host policy")
+        }
+    } else if m.policy_synced || m.guest_policy != m.offline_policy {
+        return .Some("assert:policy-sync: disconnected guest reported as synced")
+    }
+
+    // 4. assert:no-blank-active-frame
+    if m.active_frame_blank {
+        return .Some("assert:no-blank-active-frame: blank frame accepted as active healthy frame")
+    }
+
+    // 5. assert:crash-clean-recovery
+    if m.sup.state == .Crashed && (m.active_surface || !m.active_focus.is_empty()) {
+        return .Some("assert:crash-clean-recovery: crashed container retained surface or focus")
+    }
+
+    // 6. assert:install-replace-idempotent
+    if count_app(m.installed_apps, "com.folio.launcher") > 1 {
+        return .Some("assert:install-replace-idempotent: duplicate com.folio.launcher entries")
+    }
+
+    check_supervisor(m)
+}
+
+@overflow(wrap)
+fn next_rng(s: u64) -> u64 {
+    s * 6364136223846793005 + 1442695040888963407
+}
+
+struct Failure {
+    step: u64
+    err: str
+}
+
+/// Replays `actions` against a fresh model and fake kernel.
+fn replay(bug: str, actions: view Vec<str>, mut frozen_crashes: u64) -> Option<Failure> {
+    provide { droid_sys.Sys.Fake } {
+        let model = DroidModel.initial(bug)
+        for i in 0..actions.len() {
+            model.apply_action(actions[i])
+            if model.check_invariants() is .Some(err) {
+                return .Some(Failure { step: i, err: err })
+            }
+        }
+        if model.saw_frozen_crash {
+            frozen_crashes += 1
+        }
+    }
+    .None
+}
+
+/// Greedily drops actions while the same invariant still fails.
+fn shrink(bug: str, move actions: Vec<str>, err: str) -> Vec<str> {
+    let best = actions
+    let ignored: u64 = 0
+    let i: u64 = 0
+    while i < best.len() {
+        let candidate: Vec<str> = []
+        for j in 0..best.len() {
+            if j != i {
+                candidate.push(best[j].clone())
+            }
+        }
+        let same = if replay(bug, candidate, mut ignored) is .Some(f) { f.err == err } else { false }
+        if same {
+            best = candidate
+            i = 0
+        } else {
+            i += 1
+        }
+    }
+    best
+}
+
+pub fn run_self_check(trials: u64, bug: str) -> Result<u64, str> {
+    let names = action_names()
+    let frozen_crashes: u64 = 0
+    for t in 0..trials {
+        let seed: u64 = (t + 1) * 2654435761
+        let actions: Vec<str> = []
+        for _s in 0..48 {
+            seed = next_rng(seed)
+            // The low bits of an LCG cycle with a short period; draw from the high half.
+            actions.push(names[(seed >> 32) % names.len()].clone())
+        }
+        if replay(bug, actions, mut frozen_crashes) is .Some(f) {
+            let prefix: Vec<str> = []
+            for i in 0..=f.step {
+                prefix.push(actions[i].clone())
+            }
+            let minimal = shrink(bug, move prefix, f.err)
+            let trace = std.text.join(minimal, " -> ")
+            let step = f.step
+            let err = f.err.clone()
+            return .Err("trial $t step $step: $err; minimal: $trace")
+        }
+    }
+    if trials >= 200 && frozen_crashes == 0 {
+        return .Err("coverage: no trial crashed a Frozen container")
+    }
+    .Ok(trials)
+}

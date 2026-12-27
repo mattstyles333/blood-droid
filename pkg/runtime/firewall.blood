@@ -1,0 +1,147 @@
+// `droid_runtime`: permission firewall (unrestricted or strict default-deny).
+namespace droid_runtime
+
+pub const MAX_NOTICE_TITLE_BYTES: u64 = 120
+pub const MAX_NOTICE_BODY_BYTES: u64 = 500
+pub const MAX_APP_LIST_LEN: u64 = 256
+pub const MAX_LOGCAT_BYTES: u64 = 32768
+pub const MAX_CMD_OUTPUT_BYTES: u64 = 60000
+
+@derive(Copy)
+pub struct Firewall {}
+
+/// The default of `blood-droid up`: nothing is restricted.
+pub fn FirewallPolicy.unrestricted() -> FirewallPolicy {
+    FirewallPolicy {
+        camera: true
+        mic: true
+        gps: true
+        clipboard: true
+        contacts: true
+        notifications: true
+    }
+}
+
+pub fn FirewallPolicy.is_unrestricted(p: FirewallPolicy) -> bool {
+    p == FirewallPolicy.unrestricted()
+}
+
+/// The `--firewall strict` starting policy.
+pub fn FirewallPolicy.default_deny() -> FirewallPolicy {
+    FirewallPolicy {
+        camera: false
+        mic: false
+        gps: false
+        clipboard: false
+        contacts: false
+        notifications: true
+    }
+}
+
+pub fn Firewall.allows(policy: FirewallPolicy, perm: Permission) -> bool {
+    match perm {
+        .Camera => policy.camera
+        .Mic => policy.mic
+        .Gps => policy.gps
+        .Clipboard => policy.clipboard
+        .Contacts => policy.contacts
+        .Notifications => policy.notifications
+    }
+}
+
+pub fn Firewall.permission_name(perm: Permission) -> str {
+    match perm {
+        .Camera => "camera"
+        .Mic => "mic"
+        .Gps => "gps"
+        .Clipboard => "clipboard"
+        .Contacts => "contacts"
+        .Notifications => "notifications"
+    }
+}
+
+pub fn Firewall.filter_incoming(policy: FirewallPolicy, msg: BridgeMsg) -> Option<BridgeMsg> {
+    match msg {
+        .ClipboardSync { text, req_id } => {
+            if policy.clipboard {
+                .Some(.ClipboardSync { text: text.clone(), req_id: req_id })
+            } else {
+                .None
+            }
+        }
+        .Notice(n) => .Some(.Notice(sanitize_notice(n)))
+        .PermRequest { req_id, perm } => .Some(.PermRequest { req_id: req_id, perm: perm })
+        .AppList(apps) => {
+            let cap = if apps.len() > MAX_APP_LIST_LEN { MAX_APP_LIST_LEN } else { apps.len() }
+            let capped: Vec<AndroidApp> = []
+            for i in 0..cap {
+                let a = apps[i]
+                capped.push(AndroidApp {
+                    package_id: a.package_id.clone()
+                    label: a.label.clone()
+                    activity: a.activity.clone()
+                })
+            }
+            .Some(.AppList(capped))
+        }
+        .InstallReply { req_id, ok, package_id, error } => {
+            .Some(.InstallReply {
+                req_id: req_id
+                ok: ok
+                package_id: package_id.clone()
+                error: error.clone()
+            })
+        }
+        .LogcatReply { req_id, text } => {
+            .Some(.LogcatReply { req_id: req_id, text: cap_utf8(text, MAX_LOGCAT_BYTES) })
+        }
+        .CmdReply { req_id, ok, output, error } => {
+            .Some(.CmdReply {
+                req_id: req_id
+                ok: ok
+                output: cap_utf8(output, MAX_CMD_OUTPUT_BYTES)
+                error: cap_utf8(error, MAX_NOTICE_BODY_BYTES)
+            })
+        }
+        .ComposerRestart { count, pid, phase } => {
+            .Some(.ComposerRestart { count: count, pid: pid, phase: cap_utf8(phase, MAX_NOTICE_TITLE_BYTES) })
+        }
+        .UninstallPkg { .. } => .None
+        .ClearData { .. } => .None
+        .ShellExec { .. } => .None
+        .UiDump { .. } => .None
+        .AppsReq { .. } => .None
+        .PermReply { .. } => .None
+        .PolicySync { .. } => .None
+        .PolicyApplied { ok, error } => {
+            .Some(.PolicyApplied { ok: ok, error: cap_utf8(error, MAX_NOTICE_BODY_BYTES) })
+        }
+        .LaunchIntent { .. } => .None
+        .ForceStop { .. } => .None
+        .InstallApk { .. } => .None
+        .LogcatReq { .. } => .None
+        .InputEvent { .. } => .None
+        .CaptureReq { .. } => .None
+        .CaptureReply { req_id, ok, error } => {
+            .Some(.CaptureReply { req_id: req_id, ok: ok, error: error.clone() })
+        }
+        .Ping(seq) => .Some(.Ping(seq))
+        .Pong(seq) => .Some(.Pong(seq))
+    }
+}
+
+pub fn cap_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let end = s.floor_char_boundary(max_bytes)
+    s[0..end].clone()
+}
+
+fn sanitize_notice(n: BridgeNotice) -> BridgeNotice {
+    BridgeNotice {
+        package_id: n.package_id.clone()
+        title: cap_utf8(n.title, MAX_NOTICE_TITLE_BYTES)
+        body: cap_utf8(n.body, MAX_NOTICE_BODY_BYTES)
+    }
+}

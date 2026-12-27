@@ -1,0 +1,630 @@
+// `droid_driver`: Unix control socket server, client & newline-delimited JSON framing.
+namespace droid_driver
+
+pub const MAX_CTRL_LINE: u64 = 65536
+pub const MAX_SWIPE_STEPS: u64 = 64
+// Far beyond any display, and still in range as Wayland 24.8 fixed point.
+priv const MAX_COORD: i64 = 8388607
+priv const CTRL_TIMEOUT_MS: u64 = 15000
+// A client waits longer than the daemon's own bridge deadlines (install 60 s).
+priv const CALL_TIMEOUT_MS: u64 = 20000
+priv const INSTALL_CALL_TIMEOUT_MS: u64 = 65000
+priv const UNINSTALL_CALL_TIMEOUT_MS: u64 = 35000
+priv const MAX_POLL_READS: u64 = 18
+priv const WRITE_BACKOFF_MS: u64 = 2
+
+/// Every swipe step is a touch event, so the count is held to `1..=MAX_SWIPE_STEPS`.
+pub fn clamp_swipe_steps(steps: u64) -> u32 {
+    std.num.clamp(steps, 1, MAX_SWIPE_STEPS).to_u32()
+}
+
+priv fn coord(v: i64) -> i32 {
+    std.num.clamp(v, -MAX_COORD, MAX_COORD).to_i32()
+}
+
+priv fn saturate_u32(v: u64) -> u32 {
+    std.num.min(v, 4294967295).to_u32()
+}
+
+pub const DEFAULT_SHELL_TIMEOUT_MS: u64 = 30000
+pub const MAX_SHELL_TIMEOUT_MS: u64 = 300000
+
+/// Zero means the default; the daemon never waits on a guest command without bound.
+pub fn shell_timeout(ms: u64) -> u32 {
+    let v = if (ms == 0) { DEFAULT_SHELL_TIMEOUT_MS } else { std.num.min(ms, MAX_SHELL_TIMEOUT_MS) }
+    v.to_u32()
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+priv fn perm_to_str(p: droid_runtime.Permission) -> str {
+    match p {
+        .Camera => "camera",
+        .Mic => "mic",
+        .Gps => "gps",
+        .Clipboard => "clipboard",
+        .Contacts => "contacts",
+        .Notifications => "notifications",
+    }
+}
+
+priv fn parse_perm(s: str) -> droid_runtime.Permission fails { CtrlError } {
+    if (s == "camera") { return .Camera }
+    if (s == "mic") { return .Mic }
+    if (s == "gps") { return .Gps }
+    if (s == "clipboard") { return .Clipboard }
+    if (s == "contacts") { return .Contacts }
+    if (s == "notifications") { return .Notifications }
+    fail .Decode("unknown permission")
+}
+
+/// Encode a `CtrlRequest` as a single newline-terminated JSON line.
+pub fn encode_request(req: CtrlRequest) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"cmd\":")
+    match req {
+        .Status => {
+            push_json_str(mut out, "status")
+        },
+        .Freeze => {
+            push_json_str(mut out, "freeze")
+        },
+        .Thaw => {
+            push_json_str(mut out, "thaw")
+        },
+        .Down => {
+            push_json_str(mut out, "down")
+        },
+        .Install { path, replace } => {
+            push_json_str(mut out, "install")
+            out.push_str(",\"path\":")
+            push_json_str(mut out, path)
+            out.push_str(",\"replace\":")
+            out.push_str(if (replace) { "true" } else { "false" })
+        },
+        .Launch { package_id, activity, uri } => {
+            push_json_str(mut out, "launch")
+            out.push_str(",\"package_id\":")
+            push_json_str(mut out, package_id)
+            out.push_str(",\"activity\":")
+            push_json_str(mut out, activity)
+            out.push_str(",\"uri\":")
+            push_json_str(mut out, uri)
+        },
+        .ForceStop { package_id } => {
+            push_json_str(mut out, "force-stop")
+            out.push_str(",\"package_id\":")
+            push_json_str(mut out, package_id)
+        },
+        .Tap { x, y } => {
+            push_json_str(mut out, "tap")
+            out.push_str(",\"x\":")
+            out.push_i64(x.to_i64())
+            out.push_str(",\"y\":")
+            out.push_i64(y.to_i64())
+        },
+        .Swipe { x1, y1, x2, y2, steps } => {
+            push_json_str(mut out, "swipe")
+            out.push_str(",\"x1\":")
+            out.push_i64(x1.to_i64())
+            out.push_str(",\"y1\":")
+            out.push_i64(y1.to_i64())
+            out.push_str(",\"x2\":")
+            out.push_i64(x2.to_i64())
+            out.push_str(",\"y2\":")
+            out.push_i64(y2.to_i64())
+            out.push_str(",\"steps\":")
+            out.push_u64(steps.to_u64())
+        },
+        .TypeText { text } => {
+            push_json_str(mut out, "type")
+            out.push_str(",\"text\":")
+            push_json_str(mut out, text)
+        },
+        .Key { keycode } => {
+            push_json_str(mut out, "key")
+            out.push_str(",\"keycode\":")
+            out.push_u64(keycode.to_u64())
+        },
+        .Screenshot { path } => {
+            push_json_str(mut out, "screenshot")
+            out.push_str(",\"path\":")
+            push_json_str(mut out, path)
+        },
+        .FirewallGet => {
+            push_json_str(mut out, "firewall-get")
+        },
+        .FirewallSet { perm, allow } => {
+            push_json_str(mut out, "firewall-set")
+            out.push_str(",\"perm\":")
+            push_json_str(mut out, perm_to_str(perm))
+            out.push_str(",\"allow\":")
+            out.push_str(if (allow) { "true" } else { "false" })
+        },
+        .Logcat { lines, tag, pid } => {
+            push_json_str(mut out, "logcat")
+            out.push_str(",\"lines\":")
+            out.push_u64(lines.to_u64())
+            out.push_str(",\"tag\":")
+            push_json_str(mut out, tag)
+            out.push_str(",\"pid\":")
+            out.push_u64(pid.to_u64())
+        },
+        .Apps { refresh } => {
+            push_json_str(mut out, "apps")
+            out.push_str(",\"refresh\":")
+            out.push_str(if (refresh) { "true" } else { "false" })
+        },
+        .StatusJson => {
+            push_json_str(mut out, "status_json")
+        },
+        .Uninstall { package_id } => {
+            push_json_str(mut out, "uninstall")
+            out.push_str(",\"package_id\":")
+            push_json_str(mut out, package_id)
+        },
+        .ClearData { package_id } => {
+            push_json_str(mut out, "clear_data")
+            out.push_str(",\"package_id\":")
+            push_json_str(mut out, package_id)
+        },
+        .Shell { command, timeout_ms } => {
+            push_json_str(mut out, "shell")
+            out.push_str(",\"command\":")
+            push_json_str(mut out, command)
+            out.push_str(",\"timeout_ms\":")
+            out.push_u64(timeout_ms.to_u64())
+        },
+        .UiDump => {
+            push_json_str(mut out, "ui_dump")
+        },
+        .Notices => {
+            push_json_str(mut out, "notices")
+        },
+        .ClipboardGet => {
+            push_json_str(mut out, "clipboard-get")
+        },
+        .ClipboardSet { text } => {
+            push_json_str(mut out, "clipboard-set")
+            out.push_str(",\"text\":")
+            push_json_str(mut out, text)
+        },
+    }
+    out.push_str("}\n")
+    out.to_str() catch { std.Malformed { .. } => "{\"cmd\":\"status\"}\n" }
+}
+
+priv fn opt_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    try {
+        .Some(cur.field(key)?.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Decode a single JSON line into a `CtrlRequest`.
+pub fn decode_request(line: str) -> CtrlRequest fails { CtrlError } {
+    if (line.len() > MAX_CTRL_LINE) {
+        fail .TooLarge
+    }
+    let raw = std.bytes.of_str(line)
+    let cur = std.json.Cursor.new(raw)
+    let cmd = try {
+        cur.field("cmd")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => try { cur.field("op")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("missing cmd") },
+    }
+    if (cmd == "status") { return .Status }
+    if (cmd == "freeze") { return .Freeze }
+    if (cmd == "thaw") { return .Thaw }
+    if (cmd == "down") { return .Down }
+    if (cmd == "firewall-get") { return .FirewallGet }
+    if (cmd == "apps") {
+        let refresh = try { cur.field("refresh")?.as_bool()? } catch { std.json.Bad { .. } => false }
+        return .Apps { refresh: refresh }
+    }
+    if (cmd == "status_json") { return .StatusJson }
+    if (cmd == "ui_dump") { return .UiDump }
+    if (cmd == "uninstall") {
+        let package_id = try { cur.field("package_id")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("uninstall.package_id") }
+        return .Uninstall { package_id: package_id }
+    }
+    if (cmd == "clear_data") {
+        let package_id = try { cur.field("package_id")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("clear_data.package_id") }
+        return .ClearData { package_id: package_id }
+    }
+    if (cmd == "shell") {
+        let command = try { cur.field("command")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("shell.command") }
+        let timeout_ms = try { cur.field("timeout_ms")?.as_u64()? } catch { std.json.Bad { .. } => 0 }
+        return .Shell { command: command, timeout_ms: shell_timeout(timeout_ms) }
+    }
+    if (cmd == "notices") { return .Notices }
+    if (cmd == "clipboard-get") { return .ClipboardGet }
+    if (cmd == "clipboard-set") {
+        let text = try { cur.field("text")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("clipboard-set.text") }
+        return .ClipboardSet { text: text }
+    }
+    if (cmd == "install") {
+        let path = try { cur.field("path")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("install.path") }
+        let replace = try { cur.field("replace")?.as_bool()? } catch { std.json.Bad { .. } => false }
+        return .Install { path: path, replace: replace }
+    }
+    if (cmd == "launch") {
+        let package_id = try { cur.field("package_id")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("launch.package_id") }
+        let activity = try { cur.field("activity")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("launch.activity") }
+        let uri = try { cur.field("uri")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("launch.uri") }
+        return .Launch { package_id: package_id, activity: activity, uri: uri }
+    }
+    if (cmd == "force-stop") {
+        let package_id = try { cur.field("package_id")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("force-stop.package_id") }
+        return .ForceStop { package_id: package_id }
+    }
+    if (cmd == "tap") {
+        let x = try { cur.field("x")?.as_i64()? } catch { std.json.Bad { .. } => fail .Decode("tap.x") }
+        let y = try { cur.field("y")?.as_i64()? } catch { std.json.Bad { .. } => fail .Decode("tap.y") }
+        return .Tap { x: coord(x), y: coord(y) }
+    }
+    if (cmd == "swipe") {
+        let x1 = try { cur.field("x1")?.as_i64()? } catch { std.json.Bad { .. } => fail .Decode("swipe.x1") }
+        let y1 = try { cur.field("y1")?.as_i64()? } catch { std.json.Bad { .. } => fail .Decode("swipe.y1") }
+        let x2 = try { cur.field("x2")?.as_i64()? } catch { std.json.Bad { .. } => fail .Decode("swipe.x2") }
+        let y2 = try { cur.field("y2")?.as_i64()? } catch { std.json.Bad { .. } => fail .Decode("swipe.y2") }
+        let steps = try { cur.field("steps")?.as_u64()? } catch { std.json.Bad { .. } => 10 }
+        return .Swipe { x1: coord(x1), y1: coord(y1), x2: coord(x2), y2: coord(y2), steps: clamp_swipe_steps(steps) }
+    }
+    if (cmd == "type") {
+        let text = try { cur.field("text")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("type.text") }
+        return .TypeText { text: text }
+    }
+    if (cmd == "key") {
+        let keycode = try { cur.field("keycode")?.as_u64()? } catch { std.json.Bad { .. } => fail .Decode("key.keycode") }
+        return .Key { keycode: saturate_u32(keycode) }
+    }
+    if (cmd == "screenshot") {
+        let path = try { cur.field("path")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("screenshot.path") }
+        return .Screenshot { path: path }
+    }
+    if (cmd == "firewall-set") {
+        let perm_str = try { cur.field("perm")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("firewall-set.perm") }
+        let allow = try { cur.field("allow")?.as_bool()? } catch { std.json.Bad { .. } => fail .Decode("firewall-set.allow") }
+        let perm = parse_perm(perm_str)?
+        return .FirewallSet { perm: perm, allow: allow }
+    }
+    if (cmd == "logcat") {
+        let lines = try { cur.field("lines")?.as_u64()? } catch { std.json.Bad { .. } => 200 }
+        let tag = opt_str(cur, "tag") ?? ""
+        let pid = try { cur.field("pid")?.as_u64()? } catch { std.json.Bad { .. } => 0 }
+        return .Logcat { lines: saturate_u32(lines), tag: tag, pid: saturate_u32(pid) }
+    }
+    fail .Decode("unknown cmd")
+}
+
+/// Encode a `CtrlResponse` as a single newline-terminated JSON line.
+pub fn encode_response(resp: CtrlResponse) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"ok\":")
+    out.push_str(if (resp.ok) { "true" } else { "false" })
+    out.push_str(",\"payload\":")
+    push_json_str(mut out, resp.payload)
+    out.push_str(",\"error\":")
+    push_json_str(mut out, resp.error)
+    out.push_str("}\n")
+    out.to_str() catch { std.Malformed { .. } => "{\"ok\":false,\"payload\":\"\",\"error\":\"encode\"}\n" }
+}
+
+/// Decode a single JSON line into a `CtrlResponse`.
+pub fn decode_response(line: str) -> CtrlResponse fails { CtrlError } {
+    if (line.len() > MAX_CTRL_LINE) {
+        fail .TooLarge
+    }
+    let raw = std.bytes.of_str(line)
+    let cur = std.json.Cursor.new(raw)
+    let ok = try { cur.field("ok")?.as_bool()? } catch { std.json.Bad { .. } => fail .Decode("ok") }
+    let payload = try { cur.field("payload")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("payload") }
+    let error = try { cur.field("error")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("error") }
+    CtrlResponse { ok: ok, payload: payload, error: error }
+}
+
+/// Daemon-side Unix domain control socket server.
+pub struct ControlServer {
+    pub sock_path: str
+    priv listen_fd: i32
+    priv client_fd: i32
+    priv client_since_ms: i64
+    priv rx_buf: std.bytes.Bytes
+    priv discard_until_nl: bool
+}
+
+priv fn close_quiet(fd: i32) needs { droid_sys.Sys } {
+    if (fd >= 0) {
+        let closed = try {
+            droid_sys.Sys.close_fd(fd)?
+            true
+        } catch {
+            droid_sys.SysError.Io(_) => false,
+            droid_sys.SysError.Again => false,
+            droid_sys.SysError.Closed => false,
+            droid_sys.SysError.Invalid => false,
+            droid_sys.SysError.Denied => false,
+            droid_sys.SysError.Unsupported => false,
+        }
+        let _ = closed
+    }
+}
+
+priv fn send_all(fd: i32, data: [u8], deadline_ms: u64) needs { droid_sys.Sys } fails { CtrlError } {
+    let empty_fds: Vec<i32> = []
+    let sent: u64 = 0
+    while (sent < data.len()) {
+        let chunk = data[sent..data.len()]
+        let n = droid_sys.Sys.send_fds(fd, chunk, empty_fds.view_of()) catch {
+            droid_sys.SysError.Again => {
+                if (droid_sys.Sys.now_ms() >= deadline_ms) {
+                    fail .Io("write timeout")
+                }
+                droid_sys.Sys.sleep_ms(WRITE_BACKOFF_MS)
+                continue
+            },
+            droid_sys.SysError.Closed => fail .Disconnected,
+            e => fail .Sys(e),
+        }
+        if (n == 0) {
+            if (droid_sys.Sys.now_ms() >= deadline_ms) {
+                fail .Io("short write timeout")
+            }
+            droid_sys.Sys.sleep_ms(WRITE_BACKOFF_MS)
+            continue
+        }
+        sent += n
+    }
+}
+
+priv fn reset_client(mut s: ControlServer) needs { droid_sys.Sys } {
+    if (s.client_fd >= 0) {
+        close_quiet(s.client_fd)
+        s.client_fd = -1
+    }
+    s.client_since_ms = 0
+    s.rx_buf.clear()
+    s.discard_until_nl = false
+}
+
+/// Bind a new `ControlServer` listening on `sock_path`.
+pub fn ControlServer.bind(sock_path: str) -> ControlServer needs { droid_sys.Sys } fails { CtrlError } {
+    if (sock_path.is_empty()) {
+        fail .Io("empty socket path")
+    }
+    let listen_fd = droid_sys.Sys.unix_listen(sock_path) catch {
+        e => fail .Sys(e),
+    }
+    ControlServer {
+        sock_path: sock_path.clone(),
+        listen_fd: listen_fd,
+        client_fd: -1,
+        client_since_ms: 0,
+        rx_buf: std.bytes.Bytes.new(),
+        discard_until_nl: false,
+    }
+}
+
+/// The one fd to sleep on: the client once connected, else the listener. Never
+/// both, or a queued second client would keep `poll` awake forever.
+pub fn ControlServer.collect_poll_fds(s: view ControlServer, mut out: Vec<i32>) {
+    if (s.client_fd >= 0) {
+        out.push(s.client_fd)
+    } else if (s.listen_fd >= 0) {
+        out.push(s.listen_fd)
+    }
+}
+
+/// Feed raw bytes received from the active client into the line framer.
+pub fn ControlServer.push_rx(mut s: ControlServer, chunk: [u8]) -> Option<CtrlRequest> fails { CtrlError } {
+    let i: u64 = 0
+    while (i < chunk.len()) {
+        let nl = std.bytes.find_byte(chunk, i, chunk.len(), '\n')
+        let ended = nl < chunk.len()
+        if (s.discard_until_nl) {
+            s.discard_until_nl = !ended
+        } else if (s.rx_buf.len() + (nl - i) > MAX_CTRL_LINE) {
+            s.rx_buf.clear()
+            s.discard_until_nl = true
+            fail .TooLarge
+        } else {
+            s.rx_buf.push_bytes(chunk[i..nl])
+            if (ended) {
+                let line = s.rx_buf.to_str() catch {
+                    std.Malformed { .. } => {
+                        s.rx_buf.clear()
+                        fail .Decode("utf8")
+                    },
+                }
+                s.rx_buf.clear()
+                let req = decode_request(line)?
+                return .Some(req)
+            }
+        }
+        i = nl + 1
+    }
+    .None
+}
+
+priv fn send_best_effort(fd: i32, raw: [u8]) needs { droid_sys.Sys } {
+    let deadline_ms = droid_sys.Sys.now_ms() + CTRL_TIMEOUT_MS
+    let sent = try {
+        send_all(fd, raw, deadline_ms)?
+        true
+    } catch {
+        CtrlError.Io(_) => false,
+        CtrlError.Decode(_) => false,
+        CtrlError.TooLarge => false,
+        CtrlError.Disconnected => false,
+        CtrlError.Sys(_) => false,
+    }
+    let _ = sent
+}
+
+/// Non-blocking poll for one decoded `CtrlRequest`.
+pub fn ControlServer.poll_request(mut s: ControlServer) -> Option<CtrlRequest> needs { droid_sys.Sys } fails { CtrlError } {
+    if (s.sock_path.is_empty() || s.listen_fd < 0) {
+        fail .Io("control server not bound")
+    }
+    if (s.client_fd < 0) {
+        let accepted = droid_sys.Sys.unix_accept(s.listen_fd) catch {
+            e => fail .Sys(e),
+        }
+        match accepted {
+            .None => return .None,
+            .Some(fd) => {
+                s.client_fd = fd
+                s.client_since_ms = droid_sys.Sys.now_ms().to_i64()
+                s.rx_buf.clear()
+                s.discard_until_nl = false
+            },
+        }
+    }
+    let reads: u64 = 0
+    while (reads < MAX_POLL_READS) {
+        reads += 1
+        let msg = droid_sys.Sys.recv_fds(s.client_fd, 4096, 0) catch {
+            droid_sys.SysError.Closed => {
+                reset_client(mut s)
+                return .None
+            },
+            droid_sys.SysError.Again => {
+                if (s.client_since_ms > 0 && (droid_sys.Sys.now_ms().to_i64() - s.client_since_ms) > CTRL_TIMEOUT_MS.to_i64()) {
+                    reset_client(mut s)
+                }
+                return .None
+            },
+            e => {
+                reset_client(mut s)
+                fail .Sys(e)
+            },
+        }
+        if (msg.bytes.is_empty()) {
+            if (s.client_since_ms > 0 && (droid_sys.Sys.now_ms().to_i64() - s.client_since_ms) > CTRL_TIMEOUT_MS.to_i64()) {
+                reset_client(mut s)
+            }
+            return .None
+        }
+        let req_opt = try {
+            s.push_rx(msg.bytes.view_of())?
+        } catch {
+            CtrlError.Decode(_) => {
+                let err_resp = encode_response(CtrlResponse { ok: false, payload: "", error: "invalid_request" })
+                let raw = std.bytes.of_str(err_resp)
+                send_best_effort(s.client_fd, raw.view_of())
+                reset_client(mut s)
+                return .None
+            },
+            CtrlError.TooLarge => {
+                let err_resp = encode_response(CtrlResponse { ok: false, payload: "", error: "request_too_large" })
+                let raw = std.bytes.of_str(err_resp)
+                send_best_effort(s.client_fd, raw.view_of())
+                reset_client(mut s)
+                fail .TooLarge
+            },
+            e => {
+                reset_client(mut s)
+                fail e
+            },
+        }
+        match req_opt {
+            .Some(req) => return .Some(req),
+            .None => continue,
+        }
+    }
+    .None
+}
+
+/// Serialize and send a reply to the active client, then close `client_fd`.
+pub fn ControlServer.reply(mut s: ControlServer, resp: CtrlResponse) needs { droid_sys.Sys } fails { CtrlError } {
+    if (s.sock_path.is_empty()) {
+        fail .Io("empty socket path")
+    }
+    if (s.client_fd < 0) {
+        s.rx_buf.clear()
+        s.discard_until_nl = false
+        fail .Disconnected
+    }
+    let line = encode_response(resp)
+    let raw = std.bytes.of_str(line)
+    let deadline_ms = droid_sys.Sys.now_ms() + CTRL_TIMEOUT_MS
+    defer reset_client(mut s)
+    send_all(s.client_fd, raw.view_of(), deadline_ms)?
+}
+
+/// Close listener and client descriptors cleanly.
+pub fn ControlServer.close(move s: ControlServer) needs { droid_sys.Sys } {
+    close_quiet(s.client_fd)
+    close_quiet(s.listen_fd)
+}
+
+/// CLI-side Unix domain control socket client.
+pub struct ControlClient {
+    pub sock_path: str
+}
+
+/// Send one request to `sock_path` and decode the response.
+pub fn ControlClient.call(sock_path: str, req: CtrlRequest) -> CtrlResponse needs { droid_sys.Sys } fails { CtrlError } {
+    if (sock_path.is_empty()) {
+        fail .Io("empty socket path")
+    }
+    let line = encode_request(req)
+    let raw = std.bytes.of_str(line)
+    if (raw.len() > MAX_CTRL_LINE + 1) {
+        fail .TooLarge
+    }
+    let fd = droid_sys.Sys.unix_connect(sock_path) catch {
+        e => fail .Sys(e),
+    }
+    defer close_quiet(fd)
+    droid_sys.Sys.set_nonblock(fd) catch {
+        e => fail .Sys(e),
+    }
+    let timeout_ms = match req {
+        .Install { .. } => INSTALL_CALL_TIMEOUT_MS,
+        .Uninstall { .. } => UNINSTALL_CALL_TIMEOUT_MS,
+        .Shell { timeout_ms, .. } => timeout_ms.to_u64() + CALL_TIMEOUT_MS,
+        _ => CALL_TIMEOUT_MS,
+    }
+    let deadline_ms = droid_sys.Sys.now_ms() + timeout_ms
+    send_all(fd, raw.view_of(), deadline_ms)?
+    let rx_buf = std.bytes.Bytes.new()
+    while (true) {
+        let now = droid_sys.Sys.now_ms()
+        if (now >= deadline_ms) {
+            fail .Io("timeout")
+        }
+        let rem = deadline_ms - now
+        let wait_ms = if (rem < 50) { rem } else { 50 }
+        let ready = droid_sys.Sys.poll_readable(fd, wait_ms.to_i32()) catch {
+            droid_sys.SysError.Closed => fail .Disconnected,
+            e => fail .Sys(e),
+        }
+        if (!ready) {
+            continue
+        }
+        let msg = droid_sys.Sys.recv_fds(fd, 4096, 0) catch {
+            droid_sys.SysError.Closed => fail .Disconnected,
+            droid_sys.SysError.Again => continue,
+            e => fail .Sys(e),
+        }
+        let bytes = msg.bytes.view_of()
+        let nl = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
+        if (rx_buf.len() + nl > MAX_CTRL_LINE) {
+            fail .TooLarge
+        }
+        rx_buf.push_bytes(bytes[0..nl])
+        if (nl < bytes.len()) {
+            let resp_line = rx_buf.to_str() catch {
+                std.Malformed { .. } => fail .Decode("utf8"),
+            }
+            return decode_response(resp_line)?
+        }
+    }
+    fail .Io("timeout")
+}

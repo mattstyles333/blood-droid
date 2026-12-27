@@ -1,0 +1,191 @@
+// `droid_wayland`: Wayland binary wire framing, encoding, and decoding helpers.
+namespace droid_wayland
+
+pub const WIRE_HEADER_SIZE: u64 = 8
+pub const WIRE_MAX_MSG_SIZE: u32 = 65532
+
+pub struct WireMsg {
+    pub object_id: u32
+    pub opcode: u16
+    pub payload: Vec<u8>
+}
+
+@derive(Copy)
+pub struct WireHeader {
+    pub object_id: u32
+    pub opcode: u16
+    pub size: u16
+}
+
+pub fn align4(n: u64) -> u64 {
+    let rem = n % 4
+    if (rem == 0) {
+        n
+    } else {
+        n + (4 - rem)
+    }
+}
+
+pub fn read_u32_le(data: [u8], pos: u64) -> u32 fails { WireError } {
+    if (pos > data.len() || data.len() - pos < 4) {
+        fail .ShortRead
+    }
+    let b0 = data[pos].to_u32()
+    let b1 = data[pos + 1].to_u32()
+    let b2 = data[pos + 2].to_u32()
+    let b3 = data[pos + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn read_i32_le(data: [u8], pos: u64) -> i32 fails { WireError } {
+    read_u32_le(data, pos)?.to_i32()
+}
+
+pub fn decode_header(data: [u8], pos: u64) -> WireHeader fails { WireError } {
+    if (pos > data.len() || data.len() - pos < WIRE_HEADER_SIZE) {
+        fail .ShortRead
+    }
+    let object_id = read_u32_le(data, pos)?
+    let size_and_op = read_u32_le(data, pos + 4)?
+    let opcode_u32 = size_and_op & 0xFFFF
+    let size_u32 = (size_and_op >> 16) & 0xFFFF
+    if (size_u32 < 8 || (size_u32 % 4) != 0 || size_u32 > WIRE_MAX_MSG_SIZE) {
+        fail .Protocol("invalid wire message size")
+    }
+    WireHeader {
+        object_id: object_id
+        opcode: opcode_u32.to_u16()
+        size: size_u32.to_u16()
+    }
+}
+
+pub fn decode_u32(data: [u8], mut pos: u64, limit: u64) -> u32 fails { WireError } {
+    if (pos > limit || limit - pos < 4 || limit > data.len()) {
+        fail .ShortRead
+    }
+    let v = read_u32_le(data, pos)?
+    pos += 4
+    v
+}
+
+pub fn decode_i32(data: [u8], mut pos: u64, limit: u64) -> i32 fails { WireError } {
+    decode_u32(data, mut pos, limit)?.to_i32()
+}
+
+pub fn decode_fixed(data: [u8], mut pos: u64, limit: u64) -> i32 fails { WireError } {
+    decode_i32(data, mut pos, limit)?
+}
+
+pub fn fixed_from_i32(v: i32) -> i32 {
+    v * 256
+}
+
+pub fn fixed_to_i32(f: i32) -> i32 {
+    f / 256
+}
+
+pub fn decode_string(data: [u8], mut pos: u64, limit: u64) -> str fails { WireError } {
+    let raw_len = decode_u32(data, mut pos, limit)?.to_u64()
+    if (raw_len == 0) {
+        return ""
+    }
+    if (raw_len > WIRE_MAX_MSG_SIZE.to_u64()) {
+        fail .BoundsExceeded
+    }
+    let padded = align4(raw_len)
+    if (pos > limit || limit > data.len() || limit - pos < padded) {
+        fail .ShortRead
+    }
+    let str_len = if (data[pos + raw_len - 1] == 0) {
+        raw_len - 1
+    } else {
+        raw_len
+    }
+    let bytes = Vec.with_capacity(str_len)
+    for i in 0..str_len {
+        bytes.push(data[pos + i])
+    }
+    pos += padded
+    std.text.from_utf8(bytes) catch {
+        _ => { fail .Protocol("invalid utf-8 string") }
+    }
+}
+
+pub fn decode_array(data: [u8], mut pos: u64, limit: u64) -> Vec<u8> fails { WireError } {
+    let raw_len = decode_u32(data, mut pos, limit)?.to_u64()
+    if (raw_len > WIRE_MAX_MSG_SIZE.to_u64()) {
+        fail .BoundsExceeded
+    }
+    let padded = align4(raw_len)
+    if (pos > limit || limit > data.len() || limit - pos < padded) {
+        fail .ShortRead
+    }
+    let out = Vec.with_capacity(raw_len)
+    for i in 0..raw_len {
+        out.push(data[pos + i])
+    }
+    pos += padded
+    out
+}
+
+pub fn encode_header(mut out: std.bytes.Bytes, object_id: u32, opcode: u16, size: u16) {
+    out.push_u32_le(object_id)
+    let word = (size.to_u32() << 16) | opcode.to_u32()
+    out.push_u32_le(word)
+}
+
+pub fn encode_u32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_u32_le(v)
+}
+
+pub fn encode_i32(mut out: std.bytes.Bytes, v: i32) {
+    out.push_u32_le(v.to_u32())
+}
+
+pub fn encode_fixed(mut out: std.bytes.Bytes, v: i32) {
+    out.push_u32_le(v.to_u32())
+}
+
+pub fn encode_string(mut out: std.bytes.Bytes, s: str) {
+    let bytes = std.bytes.of_str(s)
+    let total = bytes.len() + 1
+    out.push_u32_le(total.to_u32())
+    out.push_bytes(bytes.view_of())
+    out.push_byte(0)
+    let padded = align4(total)
+    let pad = padded - total
+    for _ in 0..pad {
+        out.push_byte(0)
+    }
+}
+
+pub fn encode_array(mut out: std.bytes.Bytes, data: [u8]) {
+    let total = data.len()
+    out.push_u32_le(total.to_u32())
+    out.push_bytes(data)
+    let padded = align4(total)
+    let pad = padded - total
+    for _ in 0..pad {
+        out.push_byte(0)
+    }
+}
+
+pub fn finish_message(object_id: u32, opcode: u16, body: [u8]) -> Vec<u8> fails { WireError } {
+    if ((body.len() % 4) != 0) {
+        fail .Protocol("unaligned wire message body")
+    }
+    let total = WIRE_HEADER_SIZE + body.len()
+    if (total > WIRE_MAX_MSG_SIZE.to_u64()) {
+        fail .BoundsExceeded
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    encode_header(mut out, object_id, opcode, total.to_u16())
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_empty_message(object_id: u32, opcode: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(WIRE_HEADER_SIZE)
+    encode_header(mut out, object_id, opcode, 8)
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,430 @@
+// `droid_sys`: deterministic stateful in-memory fake implementation of `Sys`.
+namespace droid_sys
+
+struct FakeState {
+    next_fd: i32
+    next_pid: i32
+    clock_ms: u64
+    cgroups: Map<str, bool>
+    pids: Map<i32, str>
+    shm: Map<i32, Vec<u8>>
+    containers: Map<str, FakeContainer>
+    open_fds: Set<i32>
+}
+
+@derive(Copy)
+enum FakeContainer {
+    Running
+    Paused
+    Stopped
+}
+
+fn valid_container_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 {
+        return false
+    }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let alnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        let punct = c == 45 || c == 46 || c == 95
+        if !alnum && (i == 0 || !punct) {
+            return false
+        }
+    }
+    true
+}
+
+/// Same checks and channel order as `bd_shm_read_rgba`; `out` already holds the packed length.
+fn fake_rgba(src: Vec<u8>, offset: u64, stride: u32, width: u32, height: u32, format: u32, mut out: Vec<u8>) fails { SysError } {
+    let argb = format == 0 || format == 0x34325241
+    let xrgb = format == 1 || format == 0x34325258
+    let abgr = format == 0x34324241
+    let xbgr = format == 0x34324258
+    if !(argb || xrgb || abgr || xbgr) {
+        fail .Invalid
+    }
+    let row = width.to_u64() * 4
+    let step = stride.to_u64()
+    let total = step * height.to_u64()
+    if step < row || offset > src.len() || total > src.len() - offset {
+        fail .Invalid
+    }
+    for y in 0..height.to_u64() {
+        for x in 0..width.to_u64() {
+            let from = offset + y * step + x * 4
+            let to = y * row + x * 4
+            out[to] = if argb || xrgb { src[from + 2] } else { src[from] }
+            out[to + 1] = src[from + 1]
+            out[to + 2] = if argb || xrgb { src[from] } else { src[from + 2] }
+            out[to + 3] = if xrgb || xbgr { 255 } else { src[from + 3] }
+        }
+    }
+}
+
+fn FakeState.new() -> FakeState {
+    FakeState {
+        next_fd: 3,
+        next_pid: 1000,
+        clock_ms: 0,
+        cgroups: Map.new(),
+        pids: Map.new(),
+        shm: Map.new(),
+        containers: Map.new(),
+        open_fds: Set.new(),
+    }
+}
+
+fn open_fake_fd(mut g: FakeState) -> i32 {
+    let fd = g.next_fd
+    g.next_fd += 1
+    let _new = g.open_fds.insert(fd)
+    fd
+}
+
+pub layer Sys.Fake: Sys {
+    let state: std.sync.Mutex<FakeState> = std.sync.Mutex.new<FakeState>(FakeState.new())
+
+    fn mono_ns() -> u64 {
+        state.with { g =>
+            g.clock_ms * 1000000
+        }
+    }
+
+    fn now_ms() -> u64 {
+        state.with { g =>
+            g.clock_ms += 1
+            g.clock_ms
+        }
+    }
+
+    fn sleep_ms(ms: u64) {
+        state.with { g =>
+            g.clock_ms += ms
+        }
+    }
+
+    fn probe_host_caps() -> HostCaps fails { SysError } {
+        HostCaps {
+            binderfs_ok: true,
+            cgroup_v2_ok: true,
+            userns_ok: true,
+            memfd_ok: true,
+            binder_protocol: 8,
+        }
+    }
+
+    fn unix_listen(path: str) -> i32 fails { SysError } {
+        if path.is_empty() {
+            fail .Invalid
+        }
+        state.with { g =>
+            open_fake_fd(mut g)
+        }
+    }
+
+    fn unix_connect(path: str) -> i32 fails { SysError } {
+        if path.is_empty() {
+            fail .Invalid
+        }
+        state.with { g =>
+            open_fake_fd(mut g)
+        }
+    }
+
+    fn unix_accept(listen_fd: i32) -> Option<i32> fails { SysError } {
+        if listen_fd < 0 {
+            fail .Invalid
+        }
+        .None
+    }
+
+    fn send_fds(fd: i32, data: [u8], fds: [i32]) -> u64 fails { SysError } {
+        if fd < 0 {
+            fail .Invalid
+        }
+        if fds.len() > 32 {
+            fail .Invalid
+        }
+        data.len()
+    }
+
+    fn recv_fds(fd: i32, max_bytes: u64, _max_fds: u32) -> RecvMsg fails { SysError } {
+        if fd < 0 || max_bytes > 1048576 {
+            fail .Invalid
+        }
+        state.with { g =>
+            if !g.open_fds.contains(fd) {
+                fail .Closed
+            }
+        }
+        RecvMsg { bytes: [], fds: [] }
+    }
+
+    fn memfd_create(name: str, size: u64) -> ShmBuf fails { SysError } {
+        if name.is_empty() {
+            fail .Invalid
+        }
+        let buf = std.Vec.zeroed_u8(size)
+        let fd = state.with { g =>
+            let id = open_fake_fd(mut g)
+            g.shm.insert(id, move buf)
+            id
+        }
+        ShmBuf { fd: fd, size: size }
+    }
+
+    fn shm_read(fd: i32, offset: u64, len: u64) -> Vec<u8> fails { SysError } {
+        if fd < 0 || len > 67108864 {
+            fail .Invalid
+        }
+        state.with { g =>
+            let buf = g.shm.get(fd) catch { NotFound => fail .Invalid }
+            let bsize = buf.len()
+            if offset > bsize || len > bsize - offset {
+                fail .Invalid
+            }
+            buf.slice(offset, offset + len)
+        }
+    }
+
+    fn shm_write(fd: i32, offset: u64, src: [u8]) -> u64 fails { SysError } {
+        if fd < 0 {
+            fail .Invalid
+        }
+        state.with { g =>
+            let buf = g.shm.remove(fd) ?? fail .Invalid
+            let bsize = buf.len()
+            let slen = src.len()
+            if offset > bsize || slen > bsize - offset {
+                g.shm.insert(fd, move buf)
+                fail .Invalid
+            }
+            let dst = buf.items.slice_mut(offset, offset + slen)
+            for i in 0..slen {
+                dst[i] = src[i]
+            }
+            g.shm.insert(fd, move buf)
+            slen
+        }
+    }
+
+    fn dmabuf_read(fd: i32, offset: u64, len: u64) -> Vec<u8> fails { SysError } {
+        if fd < 0 || len > 67108864 {
+            fail .Invalid
+        }
+        state.with { g =>
+            let buf = g.shm.get(fd) catch { NotFound => fail .Invalid }
+            let bsize = buf.len()
+            if offset > bsize || len > bsize - offset {
+                fail .Invalid
+            }
+            buf.slice(offset, offset + len)
+        }
+    }
+
+    fn shm_read_rgba_into(fd: i32, offset: u64, stride: u32, width: u32, height: u32, format: u32, move dst: Vec<u8>) -> Vec<u8> fails { SysError } {
+        if fd < 0 {
+            fail .Invalid
+        }
+        let need = rgba_len(width, height)?
+        let out = dst
+        if out.len() != need {
+            std.Vec.resize_u8(mut out, need, 0)
+        }
+        state.with { g =>
+            let buf = g.shm.get(fd) catch { NotFound => fail .Invalid }
+            fake_rgba(buf, offset, stride, width, height, format, mut out)?
+        }
+        out
+    }
+
+    fn dmabuf_read_rgba_into(fd: i32, offset: u64, stride: u32, width: u32, height: u32, format: u32, move dst: Vec<u8>) -> Vec<u8> fails { SysError } {
+        if fd < 0 {
+            fail .Invalid
+        }
+        let need = rgba_len(width, height)?
+        let out = dst
+        if out.len() != need {
+            std.Vec.resize_u8(mut out, need, 0)
+        }
+        state.with { g =>
+            let buf = g.shm.get(fd) catch { NotFound => fail .Invalid }
+            if buf.len() > 67108864 {
+                fail .Invalid
+            }
+            fake_rgba(buf, offset, stride, width, height, format, mut out)?
+        }
+        out
+    }
+
+    fn read_regular_file(path: str, max_bytes: u64) -> Vec<u8> fails { SysError } {
+        if path.is_empty() || max_bytes > 33554432 {
+            fail .Invalid
+        }
+        // The fake stores no files.
+        fail .Io(2)
+    }
+
+    fn unlink_file(path: str) fails { SysError } {
+        if path.is_empty() {
+            fail .Invalid
+        }
+    }
+
+    fn close_fd(fd: i32) fails { SysError } {
+        if fd < 0 {
+            fail .Invalid
+        }
+        state.with { g =>
+            if !g.open_fds.remove(fd) {
+                fail .Invalid
+            }
+            let _removed = g.shm.remove(fd)
+        }
+    }
+
+    fn set_nonblock(fd: i32) fails { SysError } {
+        if fd < 0 {
+            fail .Invalid
+        }
+    }
+
+    fn poll_readable(fd: i32, _timeout_ms: i32) -> bool fails { SysError } {
+        if fd < 0 {
+            fail .Invalid
+        }
+        false
+    }
+
+    fn poll_any(fds: [i32], timeout_ms: i32) -> bool fails { SysError } {
+        if fds.len() > 64 {
+            fail .Invalid
+        }
+        if timeout_ms > 0 {
+            state.with { g =>
+                g.clock_ms += timeout_ms.to_u64()
+            }
+        }
+        false
+    }
+
+    /// There is no start action, so an id not seen before counts as already running.
+    fn docker_ctl(container_id: str, action: i32) -> i32 fails { SysError } {
+        if !valid_container_id(container_id) || action < 0 || action > 4 {
+            fail .Invalid
+        }
+        state.with { g =>
+            let current = g.containers.lookup(container_id.clone()) ?? .Running
+            if action == 3 {
+                if current is .Stopped { 0 } else { 1 }
+            } else if action == 4 {
+                match current {
+                    .Running => 1
+                    .Paused => 2
+                    .Stopped => 0
+                }
+            } else {
+                let next: FakeContainer = if action == 0 {
+                    if !(current is .Running) {
+                        fail .Io(5)
+                    }
+                    .Paused
+                } else if action == 1 {
+                    if !(current is .Paused) {
+                        fail .Io(5)
+                    }
+                    .Running
+                } else {
+                    .Stopped
+                }
+                g.containers.insert(container_id.clone(), next)
+                0
+            }
+        }
+    }
+
+    fn cgroup_create(path: str, _memory_high_bytes: u64) fails { SysError } {
+        if path.is_empty() {
+            fail .Invalid
+        }
+        state.with { g =>
+            if !g.cgroups.contains(path) {
+                g.cgroups.insert(path.clone(), false)
+            }
+        }
+    }
+
+    fn cgroup_freeze(path: str, freeze: bool) fails { SysError } {
+        if path.is_empty() {
+            fail .Invalid
+        }
+        state.with { g =>
+            if !g.cgroups.contains(path) {
+                fail .Io(2)
+            }
+            g.cgroups.insert(path.clone(), freeze)
+        }
+    }
+
+    fn cgroup_state(path: str) -> i32 fails { SysError } {
+        if path.is_empty() {
+            fail .Invalid
+        }
+        state.with { g =>
+            let frozen = g.cgroups.get(path) catch { NotFound => fail .Io(2) }
+            if frozen { 1 } else { 0 }
+        }
+    }
+
+    fn cgroup_kill(path: str) fails { SysError } {
+        if path.is_empty() {
+            fail .Invalid
+        }
+        state.with { g =>
+            let to_kill: Vec<i32> = []
+            g.pids.for_each { pid, cg =>
+                if cg == path {
+                    to_kill.push(pid)
+                }
+            }
+            for i in 0..to_kill.len() {
+                let _removed = g.pids.remove(to_kill[i])
+            }
+        }
+    }
+
+    fn spawn_container(spec: NsSpec) -> i32 fails { SysError } {
+        if spec.rootfs.is_empty() {
+            fail .Invalid
+        }
+        state.with { g =>
+            let pid = g.next_pid
+            g.next_pid += 1
+            g.pids.insert(pid, spec.cgroup_path.clone())
+            pid
+        }
+    }
+
+    fn pid_alive(pid: i32) -> bool {
+        if pid <= 0 {
+            return false
+        }
+        state.with { g =>
+            g.pids.contains(pid)
+        }
+    }
+
+    fn kill_pid(pid: i32, sig: i32) fails { SysError } {
+        if pid <= 0 || sig < 0 {
+            fail .Invalid
+        }
+        state.with { g =>
+            if !g.pids.contains(pid) {
+                fail .Io(3)
+            }
+            if sig != 0 {
+                let _removed = g.pids.remove(pid)
+            }
+        }
+    }
+}

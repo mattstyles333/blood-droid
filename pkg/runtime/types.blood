@@ -1,0 +1,79 @@
+// `droid_runtime`: container lifecycle, firewall, app & bridge message types.
+namespace droid_runtime
+
+@derive(Copy, Eq)
+pub enum ContainerState {
+    Stopped
+    Starting
+    Running
+    Frozen
+    Crashed
+}
+
+@derive(Copy, Eq)
+pub enum Permission {
+    Camera
+    Mic
+    Gps
+    Clipboard
+    Contacts
+    Notifications
+}
+
+@derive(Copy, Eq)
+pub struct FirewallPolicy {
+    pub camera: bool
+    pub mic: bool
+    pub gps: bool
+    pub clipboard: bool
+    pub contacts: bool
+    pub notifications: bool
+}
+
+pub struct AndroidApp {
+    pub package_id: str
+    pub label: str
+    pub activity: str
+}
+
+pub struct BridgeNotice {
+    pub package_id: str
+    pub title: str
+    pub body: str
+}
+
+pub enum BridgeMsg {
+    Notice(BridgeNotice)
+    LaunchIntent { req_id: u64, package_id: str, activity: str, uri: str }
+    ForceStop { req_id: u64, package_id: str }
+    InstallApk { req_id: u64, path: str, replace: bool }
+    InstallReply { req_id: u64, ok: bool, package_id: str, error: str }
+    LogcatReq { req_id: u64, lines: u32, tag: str, pid: u32 }
+    LogcatReply { req_id: u64, text: str }
+    InputEvent { req_id: u64, kind: str, x1: i32, y1: i32, x2: i32, y2: i32, text: str, keycode: u32, duration_ms: u32 }
+    UninstallPkg { req_id: u64, package_id: str }
+    ClearData { req_id: u64, package_id: str }
+    ShellExec { req_id: u64, command: str, timeout_ms: u32 }
+    UiDump { req_id: u64 }
+    AppsReq { req_id: u64 }
+    CmdReply { req_id: u64, ok: bool, output: str, error: str }
+    ComposerRestart { count: u32, pid: i32, phase: str }
+    CaptureReq { req_id: u64, path: str }
+    CaptureReply { req_id: u64, ok: bool, error: str }
+    AppList(Vec<AndroidApp>)
+    PermRequest { req_id: u64, perm: Permission }
+    PermReply { req_id: u64, granted: bool, reason: str }
+    ClipboardSync { text: str, req_id: u64 = 0 }
+    PolicySync { camera: bool, mic: bool, gps: bool, clipboard: bool, contacts: bool, notifications: bool }
+    PolicyApplied { ok: bool, error: str }
+    Ping(u64)
+    Pong(u64)
+}
+
+pub enum ContainerError {
+    InvalidState
+    NotRunning
+    Denied
+    Bridge(str)
+    Sys(droid_sys.SysError)
+}

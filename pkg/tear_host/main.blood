@@ -1,0 +1,229 @@
+// Tear protocol v4 host binary entry point for `blood-droid` (`blood-droid-tear`).
+// Supports TEAR_CHANNEL_FDS, TEAR_CHANNEL_ADDR, TEAR_SOCKET (+ hello), and stdio fallback.
+namespace droid_tear
+
+@derive(Copy)
+struct TearConn {
+    in_fd: i32
+    out_fd: i32
+    is_stdio: bool
+}
+
+fn TearConn.send(c: TearConn, s: str) -> bool needs { std.sys.Stdio, std.os.Libc } {
+    let b = std.bytes.of_str(s)
+    if c.is_stdio {
+        try {
+            std.sys.Stdio.write_out(b.view_of())?
+            true
+        } catch {
+            _ => false
+        }
+    } else {
+        try {
+            let _n = std.os.write_raw_all(c.out_fd, b.view_of())?
+            true
+        } catch {
+            _ => false
+        }
+    }
+}
+
+fn write_stdout_line(msg: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+fn TearConn.read_chunk(c: TearConn, mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Stdio, std.os.Libc } {
+    buf.clear()
+    if c.is_stdio {
+        return std.sys.Stdio.read_in(mut buf) catch { _ => 0 }
+    }
+    let tmp: Vec<u8> = []
+    for _i in 0..8192 {
+        tmp.push(0u8)
+    }
+    let fd = std.os.from_raw(c.in_fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    let n = std.os.read(fd, mut tmp.items.slice_mut(0, 8192)) catch { _ => 0 }
+    for i in 0..n {
+        buf.push_byte(tmp[i])
+    }
+    n
+}
+
+fn open_tear_conn() -> TearConn needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.os.Libc } {
+    let host_name = std.sys.Env.var("TEAR_HOST") ?? "main"
+    let token = std.sys.Env.var("TEAR_SOCKET_TOKEN")
+
+    if std.sys.Env.var("TEAR_CHANNEL_FDS") is .Some(fds_val) {
+        if !fds_val.is_empty() {
+            if parse_fds_env(fds_val) is .Some(pair) {
+                return TearConn { in_fd: pair.0, out_fd: pair.1, is_stdio: false }
+            }
+        }
+    }
+
+    if std.sys.Env.var("TEAR_CHANNEL_ADDR") is .Some(addr_val) {
+        if !addr_val.is_empty() {
+            if parse_loopback_addr(addr_val) is .Some(ap) {
+                let sa = if ap.0 {
+                    std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: ap.1 }
+                } else {
+                    std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: ap.1 }
+                }
+                let sock = std.sys.Net.connect(sa, .None) catch {
+                    _ => return TearConn { in_fd: 0, out_fd: 1, is_stdio: true }
+                }
+                let fd = std.os.into_raw(sock)
+                return TearConn { in_fd: fd, out_fd: fd, is_stdio: false }
+            }
+        }
+    }
+
+    if std.sys.Env.var("TEAR_SOCKET") is .Some(sock_val) {
+        if !sock_val.is_empty() {
+            let conn = if parse_loopback_addr(sock_val) is .Some(ap) {
+                let sa = if ap.0 {
+                    std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: ap.1 }
+                } else {
+                    std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: ap.1 }
+                }
+                let sock = std.sys.Net.connect(sa, .None) catch {
+                    _ => return TearConn { in_fd: 0, out_fd: 1, is_stdio: true }
+                }
+                let fd = std.os.into_raw(sock)
+                TearConn { in_fd: fd, out_fd: fd, is_stdio: false }
+            } else {
+                let sock = std.sys.Unix.connect(sock_val) catch {
+                    _ => return TearConn { in_fd: 0, out_fd: 1, is_stdio: true }
+                }
+                let fd = std.os.into_raw(sock)
+                TearConn { in_fd: fd, out_fd: fd, is_stdio: false }
+            }
+            if !conn.send(tear_hello_line(host_name, token)) {
+                return TearConn { in_fd: 0, out_fd: 1, is_stdio: true }
+            }
+            return conn
+        }
+    }
+
+    TearConn { in_fd: 0, out_fd: 1, is_stdio: true }
+}
+
+/// Stops the old container so the persistent fake kernel holds nothing from the last test.
+fn reset_model(mut model: DroidModel, bug: str) needs { droid_sys.Sys } {
+    model.apply_action("stop")
+    model = DroidModel.initial(bug)
+}
+
+fn run_tear_loop(conn: TearConn, initial_bug: str) needs { std.sys.Stdio, std.os.Libc, droid_sys.Sys } {
+    let model = DroidModel.initial(initial_bug)
+    let buf = std.bytes.Bytes.new()
+    let pending = ""
+    loop {
+        let n = conn.read_chunk(mut buf)
+        if n == 0 {
+            break
+        }
+        let chunk = try {
+            buf.to_str()?
+        } catch {
+            Malformed { .. } => break
+        }
+        pending.push(chunk)
+        let lines = pending.split("\n")
+        if lines.len() <= 1 {
+            continue
+        }
+        let count = lines.len() - 1
+        let tail = lines[count].clone()
+        for i in 0..count {
+            let line = lines[i].trim()
+            if line.is_empty() {
+                continue
+            }
+            let id = json_get_u64(line, "id") ?? 0
+            let op = json_get_str(line, "op") ?? ""
+            let now_ns = json_get_u64(line, "nowNs") ?? 0
+
+            let ok = if op == "describe" {
+                conn.send(reply_describe(id))
+            } else if op == "open" {
+                let bug = json_get_str(line, "bug") ?? initial_bug
+                reset_model(mut model, bug)
+                if model.check_invariants() is .Some(err) {
+                    conn.send(reply_error(id, now_ns, "invariant", err))
+                } else {
+                    conn.send(reply_ok(id, now_ns))
+                }
+            } else if op == "choices" {
+                conn.send(reply_result(id, now_ns, tear_choices_json()))
+            } else if op == "act" {
+                let action = json_get_str(line, "action") ?? ""
+                model.apply_action(action)
+                conn.send(reply_ok(id, now_ns))
+            } else if op == "check" {
+                if model.check_invariants() is .Some(err) {
+                    conn.send(reply_error(id, now_ns, "invariant", err))
+                } else {
+                    conn.send(reply_ok(id, now_ns))
+                }
+            } else if op == "settle" || op == "turn" || op == "reply" || op == "close" {
+                if op == "close" {
+                    reset_model(mut model, initial_bug)
+                }
+                conn.send(reply_ok(id, now_ns))
+            } else {
+                conn.send(reply_error(id, now_ns, "protocol", "unknown op: $op"))
+            }
+            if !ok {
+                return
+            }
+        }
+        pending = tail
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        let self_check = false
+        let bug_name = ""
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "--self-check" {
+                self_check = true
+            } else if (a == "--bug-name" || a == "--plant-bug") && i + 1 < args.len() {
+                bug_name = args[i + 1].clone()
+                i += 1
+            }
+            i += 1
+        }
+
+        if self_check {
+            match run_self_check(200, bug_name) {
+                .Ok(n) => {
+                    if !write_stdout_line("blood-droid-tear self-check PASS: $n trials, 0 violations\n") {
+                        return 1
+                    }
+                    return 0
+                }
+                .Err(msg) => {
+                    let _wrote = write_stdout_line("blood-droid-tear self-check FAIL: $msg\n")
+                    return 1
+                }
+            }
+        }
+
+        provide { droid_sys.Sys.Fake } {
+            let conn = open_tear_conn()
+            run_tear_loop(conn, bug_name)
+        }
+        0
+    }
+}

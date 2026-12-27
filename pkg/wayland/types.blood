@@ -1,0 +1,64 @@
+// `droid_wayland`: core Wayland surface, input, wire & capture types.
+namespace droid_wayland
+
+@derive(Copy, Eq)
+pub enum SurfaceRole {
+    None
+    Toplevel
+    Popup
+    Subsurface
+}
+
+pub struct SurfaceFrame {
+    pub width: u32
+    pub height: u32
+    pub stride: u32
+    pub pixels: Vec<u8>
+}
+
+/// Result of capturing the live frame; `captured` is false when there is none.
+@derive(Copy, Eq)
+pub struct PrimaryCapture {
+    pub captured: bool
+    pub width: u32
+    pub height: u32
+    pub blank: bool
+}
+
+@derive(Copy, Eq)
+pub enum PointerAction {
+    Move
+    Down
+    Up
+    Axis
+}
+
+@derive(Copy, Eq)
+pub enum TouchAction {
+    Down
+    Motion
+    Up
+    Cancel
+}
+
+@derive(Copy, Eq)
+pub enum InputEvent {
+    Pointer { action: PointerAction, x: i32, y: i32, button: u32 }
+    Touch { action: TouchAction, id: i32, x: i32, y: i32 }
+    Key { keycode: u32, pressed: bool }
+}
+
+pub enum WireError {
+    ShortRead
+    Overflow
+    InvalidId
+    BoundsExceeded
+    Protocol(str)
+    Sys(droid_sys.SysError)
+}
+
+pub enum CaptureError {
+    EmptyFrame
+    Encode(str)
+    Io(str)
+}

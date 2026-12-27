@@ -1,0 +1,188 @@
+// `droid_tear`: Tear protocol v4 JSON-lines helper for `blood-droid`.
+namespace droid_tear
+
+pub const TEAR_PROTOCOL_VERSION: u32 = 4
+
+pub struct TearHello {
+    pub protocol: u32
+    pub host: str
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = "\""
+    let b = std.bytes.of_str(s)
+    let v = b.view_of()
+    for i in 0..v.len() {
+        let c = v[i]
+        if c == '"' {
+            out.push("\\\"")
+        } else if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else {
+            let one = std.bytes.Bytes.with_capacity(1)
+            one.push_byte(c)
+            let ch = one.to_str() ?? ""
+            out.push(ch)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn json_get_str(line: str, key: str) -> Option<str> {
+    let needle = "\""
+    needle.push(key)
+    needle.push("\":")
+    let pos = line.find(needle) catch { NotFound => return .None }
+    let start = pos + needle.len()
+    let b = std.bytes.of_str(line)
+    let v = b.view_of()
+    let i = start
+    while i < v.len() && (v[i] == ' ' || v[i] == '\t') {
+        i += 1
+    }
+    if i >= v.len() || v[i] != '"' {
+        return .None
+    }
+    i += 1
+    let out = std.bytes.Bytes.new()
+    while i < v.len() {
+        let c = v[i]
+        if c == '\\' && i + 1 < v.len() {
+            let n = v[i + 1]
+            if n == 'n' { out.push_byte('\n') }
+            else if n == 'r' { out.push_byte('\r') }
+            else if n == 't' { out.push_byte('\t') }
+            else { out.push_byte(n) }
+            i += 2
+        } else if c == '"' {
+            break
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    let decoded = out.to_str() catch { Malformed { .. } => return .None }
+    .Some(decoded)
+}
+
+pub fn json_get_u64(line: str, key: str) -> Option<u64> {
+    let needle = "\""
+    needle.push(key)
+    needle.push("\":")
+    let pos = line.find(needle) catch { NotFound => return .None }
+    let start = pos + needle.len()
+    let b = std.bytes.of_str(line)
+    let v = b.view_of()
+    let i = start
+    while i < v.len() && (v[i] == ' ' || v[i] == '\t' || v[i] == '"') {
+        i += 1
+    }
+    let digits = std.bytes.Bytes.new()
+    while i < v.len() && v[i] >= '0' && v[i] <= '9' {
+        digits.push_byte(v[i])
+        i += 1
+    }
+    if digits.len() == 0 {
+        return .None
+    }
+    let s = digits.to_str() catch { Malformed { .. } => return .None }
+    let n = std.num.parse_u64(s) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some(n)
+}
+
+pub fn reply_ok(id: u64, now_ns: u64) -> str {
+    "{\"v\":4,\"id\":$id,\"ok\":true,\"nowNs\":\"$now_ns\",\"idle\":true,\"out\":[],\"nextTimerNs\":null,\"timers\":{},\"events\":[],\"done\":[],\"decisions\":{\"platform\":{\"entries\":[],\"dropped\":0},\"runtime\":{\"entries\":[],\"dropped\":0},\"db\":{\"entries\":[],\"dropped\":0}},\"nodes\":[]}\n"
+}
+
+pub fn reply_result(id: u64, now_ns: u64, raw_result: str) -> str {
+    "{\"v\":4,\"id\":$id,\"ok\":true,\"result\":$raw_result,\"nowNs\":\"$now_ns\",\"idle\":true,\"out\":[],\"nextTimerNs\":null,\"timers\":{},\"events\":[],\"done\":[],\"decisions\":{\"platform\":{\"entries\":[],\"dropped\":0},\"runtime\":{\"entries\":[],\"dropped\":0},\"db\":{\"entries\":[],\"dropped\":0}},\"nodes\":[]}\n"
+}
+
+pub fn reply_error(id: u64, now_ns: u64, name: str, message: str) -> str {
+    let qn = json_escape(name)
+    let qm = json_escape(message)
+    "{\"v\":4,\"id\":$id,\"ok\":false,\"error\":{\"kind\":\"assert\",\"message\":$qm,\"failure\":{\"name\":$qn,\"message\":$qm}},\"nowNs\":\"$now_ns\",\"idle\":true,\"out\":[],\"nextTimerNs\":null,\"timers\":{},\"events\":[],\"done\":[],\"decisions\":{\"platform\":{\"entries\":[],\"dropped\":0},\"runtime\":{\"entries\":[],\"dropped\":0},\"db\":{\"entries\":[],\"dropped\":0}},\"nodes\":[]}\n"
+}
+
+pub fn reply_describe(id: u64) -> str {
+    let res = "{\"tests\":[{\"id\":\"blood-droid.runtime\",\"description\":\"blood-droid supervisor, firewall, clipboard, capture and app registry invariants\",\"hosts\":[\"blood-droid\"],\"concurrency\":2,\"maxSteps\":64}]}"
+    reply_result(id, 0, res)
+}
+
+pub fn tear_choices_json() -> str {
+    let names = action_names()
+    let out = "[["
+    for i in 0..names.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("{\"action\":")
+        out.push(json_escape(names[i]))
+        out.push("}")
+    }
+    out.push("]]")
+    out
+}
+
+pub fn tear_hello_line(name: str, token: Option<str>) -> str {
+    let qn = json_escape(name)
+    let out = "{\"v\":4,\"hello\":\"host\",\"name\":$qn"
+    if token is .Some(t) {
+        if !t.is_empty() {
+            let qt = json_escape(t)
+            out.push(",\"token\":")
+            out.push(qt)
+        }
+    }
+    out.push("}\n")
+    out
+}
+
+pub fn parse_fds_env(val: str) -> Option<(i32, i32)> {
+    let parts = val.split(",")
+    if parts.len() != 2 {
+        return .None
+    }
+    let a = std.num.parse_u64(parts[0].trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    let b = std.num.parse_u64(parts[1].trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if a > 65535 || b > 65535 {
+        return .None
+    }
+    .Some((a.to_i32(), b.to_i32()))
+}
+
+pub fn parse_loopback_addr(val: str) -> Option<(bool, u16)> {
+    let cleaned = if val.starts_with("tcp://") {
+        let b = std.bytes.of_str(val)
+        std.text.from_utf8_slice(b.view_of()[6..b.len()]) ?? ""
+    } else {
+        val
+    }
+    let is_v6 = cleaned.starts_with("[::1]:")
+    let host_ok = is_v6 || cleaned.starts_with("127.0.0.1:") || cleaned.starts_with("localhost:")
+    if !host_ok {
+        return .None
+    }
+    let parts = cleaned.split(":")
+    let port_str = parts[parts.len() - 1].trim()
+    let port = std.num.parse_u64(port_str) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if port == 0 || port > 65535 {
+        return .None
+    }
+    .Some((is_v6, port.to_u16()))
+}
