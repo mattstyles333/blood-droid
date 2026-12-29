@@ -3,10 +3,10 @@
 [![CI](https://github.com/mattstyles333/blood-droid/actions/workflows/ci.yml/badge.svg)](https://github.com/mattstyles333/blood-droid/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/mattstyles333/blood-droid)](https://github.com/mattstyles333/blood-droid/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-[![Blood 0.0.25](https://img.shields.io/badge/Blood-0.0.25-e63946)](https://github.com/anomalyco/blood)
+[![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-e63946)](https://github.com/anomalyco/blood)
 ![Android 13, zero QEMU](https://img.shields.io/badge/Android-13%20(Zero%20QEMU)-3ddc84)
 
-**Run real Android 13 natively on Linux with ~6 MiB of host daemon RAM: zero QEMU, zero KVM, zero `--privileged`, one 1 MiB binary.** Written in [Blood `0.0.25`](https://github.com/anomalyco/blood) with a pure-Blood headless Wayland server, an opt-in guest-enforced permission firewall, a C (Bionic) guest bridge and Tear v4 state-model checking.
+**Run real Android 13 natively on Linux with ~6 MiB of host daemon RAM: zero QEMU, zero KVM, zero `--privileged`, one 1 MiB binary.** Written in [Blood `0.0.26`](https://github.com/anomalyco/blood) with a pure-Blood headless Wayland server, an opt-in guest-enforced permission firewall, a C (Bionic) guest bridge and Tear v4 state-model checking.
 
 It is a headless runtime for installing, driving and screenshotting APKs, not a daily-driver desktop Android. The ~6 MiB is the host daemon alone: Android itself still needs its own memory (536 MiB anonymous RAM measured), and the Android boot runs in a Docker container.
 

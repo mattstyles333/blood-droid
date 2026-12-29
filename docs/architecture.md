@@ -1,6 +1,6 @@
 # Architecture
 
-`blood-droid` is structured as a 6-package Blood `0.0.25` workspace plus a small, dependency-free Bionic C guest daemon (`bridge/blood-droid-bridge.c`).
+`blood-droid` is structured as a 6-package Blood `0.0.26` workspace plus a small, dependency-free Bionic C guest daemon (`bridge/blood-droid-bridge.c`).
 
 ## Workspace Packages
 
