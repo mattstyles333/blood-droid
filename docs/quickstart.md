@@ -6,7 +6,7 @@ This guide for `blood-droid` `v2.1.0` walks through host checks, the headless pr
 
 - **Host OS:** Linux `x86_64` with kernel `binderfs`, `squashfs`, and `cgroup v2`.
 - **Toolchain (choose one):**
-  - **Blood `0.0.25`** (`./tools/blood.sh`), `clang`, `lld`, `pkg-config`, `libwayland-dev`, `squashfs-tools`, `e2fsprogs`.
+  - **Blood `0.0.26`** (`./tools/blood.sh`), `clang`, `lld`, `pkg-config`, `libwayland-dev`, `squashfs-tools`, `e2fsprogs`.
   - **Docker** (with BuildKit) to build and run the `Dockerfile` stages without installing Blood locally.
 - **For `scripts/boot-android.sh --full` (section 5):** Docker, and binder devices under `/dev/binderfs`. If `bridge/build/` has no Android bridge (a source checkout), the script builds one, which needs the Android NDK (`ANDROID_NDK_HOME`) or `zig`. `--adb-port` also needs `python3`, and `--data-dir` needs `flock`.
 - **Optional (for building `examples/demo-apk`):** JDK 17 (`javac`, `keytool`) and Android SDK (`aapt2`, `d8`, `zipalign`, `apksigner`, `android.jar`).
