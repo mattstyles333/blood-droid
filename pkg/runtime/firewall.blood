@@ -8,6 +8,7 @@ pub const MAX_LOGCAT_BYTES: u64 = 32768
 pub const MAX_CMD_OUTPUT_BYTES: u64 = 60000
 
 @derive(Copy)
+// bandage-ignore-next-line unused-type -- zero-field namespace carrier for Firewall.* permission helpers
 pub struct Firewall {}
 
 /// The default of `blood-droid up`: nothing is restricted.

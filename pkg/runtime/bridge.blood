@@ -57,33 +57,26 @@ pub fn BridgeServer.bind(sock_path: str) -> BridgeServer needs { droid_sys.Sys }
 }
 
 fn BridgeServer.reset_client(mut s: BridgeServer) needs { droid_sys.Sys } {
-    if s.client_fd >= 0 {
-        let _c = close_fd_quiet(s.client_fd)
-        s.client_fd = -1
-    }
+    s.client_fd = close_optional_fd(s.client_fd)
     s.rx.clear()
 }
 
-pub fn BridgeServer.poll_messages(mut s: BridgeServer, policy: FirewallPolicy) -> Vec<BridgeMsg> needs { droid_sys.Sys } fails { ContainerError } {
-    if s.listen_fd < 0 {
-        fail .Bridge("closed")
+fn BridgeServer.accept_client(mut s: BridgeServer) -> bool needs { droid_sys.Sys } fails { ContainerError } {
+    let accepted = try {
+        droid_sys.Sys.unix_accept(s.listen_fd)?
+    } catch {
+        e => fail .Sys(e)
     }
-    if s.client_fd < 0 {
-        let accepted = try {
-            droid_sys.Sys.unix_accept(s.listen_fd)?
-        } catch {
-            e => fail .Sys(e)
-        }
-        if accepted is .Some(cfd) {
-            s.client_fd = cfd
-            s.accepted += 1
-            s.rx.clear()
-        } else {
-            return []
-        }
+    if accepted is .Some(cfd) {
+        s.client_fd = cfd
+        s.accepted += 1
+        s.rx.clear()
+        return true
     }
+    false
+}
 
-    let peer_closed = false
+fn BridgeServer.read_chunks(mut s: BridgeServer) -> bool needs { droid_sys.Sys } {
     let chunks: u64 = 0
     while chunks < 16 {
         let readable = try {
@@ -91,12 +84,8 @@ pub fn BridgeServer.poll_messages(mut s: BridgeServer, policy: FirewallPolicy) -
         } catch {
             droid_sys.SysError.Again => break
             _ => {
-                if s.client_fd >= 0 {
-                    let _c = close_fd_quiet(s.client_fd)
-                    s.client_fd = -1
-                }
-                peer_closed = true
-                break
+                s.client_fd = close_optional_fd(s.client_fd)
+                return true
             }
         }
         if !readable {
@@ -107,12 +96,8 @@ pub fn BridgeServer.poll_messages(mut s: BridgeServer, policy: FirewallPolicy) -
         } catch {
             droid_sys.SysError.Again => break
             _ => {
-                if s.client_fd >= 0 {
-                    let _c = close_fd_quiet(s.client_fd)
-                    s.client_fd = -1
-                }
-                peer_closed = true
-                break
+                s.client_fd = close_optional_fd(s.client_fd)
+                return true
             }
         }
         close_fds_quiet(chunk.fds.view_of())
@@ -122,60 +107,68 @@ pub fn BridgeServer.poll_messages(mut s: BridgeServer, policy: FirewallPolicy) -
         push_rx_chunk(mut s.rx, chunk.bytes.view_of())
         chunks += 1
     }
+    false
+}
 
+fn BridgeServer.reply_or_close(mut s: BridgeServer, reply: BridgeMsg) -> bool needs { droid_sys.Sys } {
+    if s.client_fd < 0 {
+        return false
+    }
+    let sent = try {
+        send_msg_on_fd(s.client_fd, reply)?
+        true
+    } catch {
+        _ => false
+    }
+    if !sent {
+        s.client_fd = close_optional_fd(s.client_fd)
+        return true
+    }
+    false
+}
+
+/// Decodes one inbound line, applies the firewall and answers permission/ping
+/// requests. Returns true when the peer socket had to be closed.
+fn process_bridge_line(mut s: BridgeServer, policy: FirewallPolicy, line: str, mut out: Vec<BridgeMsg>) -> bool needs { droid_sys.Sys } {
+    let raw_msg = decode_bridge_msg(line) ?? return false
+    let msg = Firewall.filter_incoming(policy, raw_msg) ?? return false
+    match msg {
+        .PermRequest { req_id, perm } => {
+            let granted = Firewall.allows(policy, perm)
+            let pname = Firewall.permission_name(perm)
+            let reason = if granted { "allowed: $pname" } else { "denied by policy: $pname" }
+            let reply = BridgeMsg.PermReply {
+                req_id: req_id
+                granted: granted
+                reason: reason
+            }
+            out.push(.PermRequest { req_id: req_id, perm: perm })
+            return s.reply_or_close(reply)
+        }
+        .Ping(seq) => {
+            out.push(.Ping(seq))
+            return s.reply_or_close(.Pong(seq))
+        }
+        other => out.push(other),
+    }
+    false
+}
+
+pub fn BridgeServer.poll_messages(mut s: BridgeServer, policy: FirewallPolicy) -> Vec<BridgeMsg> needs { droid_sys.Sys } fails { ContainerError } {
+    if s.listen_fd < 0 {
+        fail .Bridge("closed")
+    }
+    if s.client_fd < 0 {
+        if !(s.accept_client()?) {
+            return []
+        }
+    }
+    let peer_closed = s.read_chunks()
     let lines = take_complete_lines(mut s.rx)
     let out: Vec<BridgeMsg> = []
     for i in 0..lines.len() {
-        let decoded = decode_bridge_msg(lines[i])
-        if decoded is .Some(raw_msg) {
-            let filtered = Firewall.filter_incoming(policy, raw_msg)
-            if filtered is .Some(msg) {
-                match msg {
-                    .PermRequest { req_id, perm } => {
-                        let granted = Firewall.allows(policy, perm)
-                        let pname = Firewall.permission_name(perm)
-                        let reason = if granted { "allowed: $pname" } else { "denied by policy: $pname" }
-                        let reply = BridgeMsg.PermReply {
-                            req_id: req_id
-                            granted: granted
-                            reason: reason
-                        }
-                        out.push(.PermRequest { req_id: req_id, perm: perm })
-                        if s.client_fd >= 0 {
-                            let sent = try {
-                                send_msg_on_fd(s.client_fd, reply)?
-                                true
-                            } catch {
-                                _ => false
-                            }
-                            if !sent {
-                                let _c = close_fd_quiet(s.client_fd)
-                                s.client_fd = -1
-                                peer_closed = true
-                            }
-                        }
-                    }
-                    .Ping(seq) => {
-                        out.push(.Ping(seq))
-                        if s.client_fd >= 0 {
-                            let sent = try {
-                                send_msg_on_fd(s.client_fd, .Pong(seq))?
-                                true
-                            } catch {
-                                _ => false
-                            }
-                            if !sent {
-                                let _c = close_fd_quiet(s.client_fd)
-                                s.client_fd = -1
-                                peer_closed = true
-                            }
-                        }
-                    }
-                    other => {
-                        out.push(other)
-                    }
-                }
-            }
+        if process_bridge_line(mut s, policy, lines[i], mut out) {
+            peer_closed = true
         }
     }
     if peer_closed || s.client_fd < 0 {
@@ -199,14 +192,8 @@ pub fn BridgeServer.send(mut s: BridgeServer, msg: BridgeMsg) needs { droid_sys.
 }
 
 pub fn BridgeServer.close(mut s: BridgeServer) needs { droid_sys.Sys } {
-    if s.client_fd >= 0 {
-        let _c = close_fd_quiet(s.client_fd)
-        s.client_fd = -1
-    }
-    if s.listen_fd >= 0 {
-        let _c = close_fd_quiet(s.listen_fd)
-        s.listen_fd = -1
-    }
+    s.client_fd = close_optional_fd(s.client_fd)
+    s.listen_fd = close_optional_fd(s.listen_fd)
     s.rx.clear()
 }
 
@@ -232,14 +219,6 @@ pub struct BridgeClient {
     priv rx: LineBuf
 }
 
-pub fn BridgeClient.new(sock_path: str) -> BridgeClient {
-    BridgeClient {
-        sock_path: sock_path.clone()
-        sock_fd: -1
-        rx: LineBuf.new()
-    }
-}
-
 pub fn BridgeClient.connect(sock_path: str) -> BridgeClient needs { droid_sys.Sys } fails { ContainerError } {
     let fd = try {
         droid_sys.Sys.unix_connect(sock_path)?
@@ -254,11 +233,7 @@ pub fn BridgeClient.connect(sock_path: str) -> BridgeClient needs { droid_sys.Sy
 }
 
 fn BridgeClient.reset_sock(mut s: BridgeClient) needs { droid_sys.Sys } {
-    if s.sock_fd >= 0 {
-        let _c = close_fd_quiet(s.sock_fd)
-        s.sock_fd = -1
-    }
-    s.rx.clear()
+    s.close()
 }
 
 pub fn BridgeClient.send(mut s: BridgeClient, msg: BridgeMsg) needs { droid_sys.Sys } fails { ContainerError } {
@@ -275,20 +250,76 @@ pub fn BridgeClient.send(mut s: BridgeClient, msg: BridgeMsg) needs { droid_sys.
     }
 }
 
-pub fn BridgeClient.recv(mut s: BridgeClient, timeout_ms: i32) -> Option<BridgeMsg> needs { droid_sys.Sys } fails { ContainerError } {
-    if s.sock_fd < 0 {
-        fail .Bridge("closed")
-    }
+fn take_decoded_msg(mut rx: LineBuf) -> Option<BridgeMsg> {
     while true {
-        match take_one_line(mut s.rx) {
+        match take_one_line(mut rx) {
             .Line(line) => {
-                if decode_bridge_msg(line) is .Some(msg) {
+                let decoded = decode_bridge_msg(line)
+                if decoded is .Some(msg) {
                     return .Some(msg)
                 }
             }
             .Invalid => ()
             .NeedMore => break
         }
+    }
+    .None
+}
+
+enum RecvRead {
+    Data(Vec<u8>)
+    Retry
+    Done
+}
+
+fn recover_read(mut s: BridgeClient, e: droid_sys.SysError) -> bool needs { droid_sys.Sys } fails { ContainerError } {
+    match e {
+        .Again => false
+        .Closed => {
+            s.reset_sock()
+            fail .Bridge("closed")
+        }
+        other => {
+            s.reset_sock()
+            fail .Sys(other)
+        }
+    }
+}
+
+fn BridgeClient.read_step(mut s: BridgeClient, wait_ms: i32, timeout_ms: i32) -> RecvRead needs { droid_sys.Sys } fails { ContainerError } {
+    let readable = try {
+        droid_sys.Sys.poll_readable(s.sock_fd, wait_ms)?
+    } catch {
+        e => {
+            let _retry = recover_read(mut s, e)?
+            return if timeout_ms == 0 { .Done } else { .Retry }
+        }
+    }
+    if !readable {
+        return if timeout_ms >= 0 { .Done } else { .Retry }
+    }
+    let chunk = try {
+        droid_sys.Sys.recv_fds(s.sock_fd, RECV_CHUNK_BYTES, 0)?
+    } catch {
+        e => {
+            let _retry = recover_read(mut s, e)?
+            return if timeout_ms == 0 { .Done } else { .Retry }
+        }
+    }
+    close_fds_quiet(chunk.fds.view_of())
+    if chunk.bytes.is_empty() {
+        return if timeout_ms == 0 { .Done } else { .Retry }
+    }
+    .Data(chunk.bytes)
+}
+
+pub fn BridgeClient.recv(mut s: BridgeClient, timeout_ms: i32) -> Option<BridgeMsg> needs { droid_sys.Sys } fails { ContainerError } {
+    if s.sock_fd < 0 {
+        fail .Bridge("closed")
+    }
+    let first = take_decoded_msg(mut s.rx)
+    if first is .Some(msg) {
+        return .Some(msg)
     }
     let deadline: u64 = if timeout_ms > 0 {
         droid_sys.Sys.now_ms() + timeout_ms.to_u64()
@@ -308,93 +339,33 @@ pub fn BridgeClient.recv(mut s: BridgeClient, timeout_ms: i32) -> Option<BridgeM
             let rem = deadline - now
             if rem > 2147483647 { 2147483647 } else { rem.to_i32() }
         }
-        let readable = try {
-            droid_sys.Sys.poll_readable(s.sock_fd, wait_ms)?
-        } catch {
-            droid_sys.SysError.Again => {
+        match s.read_step(wait_ms, timeout_ms)? {
+            .Done => return .None
+            .Retry => continue
+            .Data(bytes) => {
+                push_rx_chunk(mut s.rx, bytes.view_of())
+                if take_decoded_msg(mut s.rx) is .Some(msg) {
+                    return .Some(msg)
+                }
                 if timeout_ms == 0 {
                     return .None
                 }
-                continue
             }
-            droid_sys.SysError.Closed => {
-                s.reset_sock()
-                fail .Bridge("closed")
-            }
-            e => {
-                s.reset_sock()
-                fail .Sys(e)
-            }
-        }
-        if !readable {
-            if timeout_ms >= 0 {
-                return .None
-            }
-            continue
-        }
-        let chunk = try {
-            droid_sys.Sys.recv_fds(s.sock_fd, RECV_CHUNK_BYTES, 0)?
-        } catch {
-            droid_sys.SysError.Again => {
-                if timeout_ms == 0 {
-                    return .None
-                }
-                continue
-            }
-            droid_sys.SysError.Closed => {
-                s.reset_sock()
-                fail .Bridge("closed")
-            }
-            e => {
-                s.reset_sock()
-                fail .Sys(e)
-            }
-        }
-        close_fds_quiet(chunk.fds.view_of())
-        if chunk.bytes.is_empty() {
-            if timeout_ms == 0 {
-                return .None
-            }
-            continue
-        }
-        push_rx_chunk(mut s.rx, chunk.bytes.view_of())
-        while true {
-            match take_one_line(mut s.rx) {
-                .Line(line) => {
-                    if decode_bridge_msg(line) is .Some(msg) {
-                        return .Some(msg)
-                    }
-                }
-                .Invalid => ()
-                .NeedMore => break
-            }
-        }
-        if timeout_ms == 0 {
-            return .None
         }
     }
     .None
 }
 
 pub fn BridgeClient.close(mut s: BridgeClient) needs { droid_sys.Sys } {
-    if s.sock_fd >= 0 {
-        let _c = close_fd_quiet(s.sock_fd)
-        s.sock_fd = -1
-    }
+    s.sock_fd = close_optional_fd(s.sock_fd)
     s.rx.clear()
 }
 
-pub fn BridgeClient.feed(mut s: BridgeClient, data: [u8]) -> Vec<BridgeMsg> {
-    push_rx_chunk(mut s.rx, data)
-    let lines = take_complete_lines(mut s.rx)
-    let out: Vec<BridgeMsg> = []
-    for i in 0..lines.len() {
-        let decoded = decode_bridge_msg(lines[i])
-        if decoded is .Some(msg) {
-            out.push(msg)
-        }
+fn close_optional_fd(fd: i32) -> i32 needs { droid_sys.Sys } {
+    if fd >= 0 {
+        let _c = close_fd_quiet(fd)
     }
-    out
+    -1
 }
 
 fn close_fd_quiet(fd: i32) -> bool needs { droid_sys.Sys } {
@@ -834,13 +805,25 @@ pub fn decode_bridge_msg(line: str) -> Option<BridgeMsg> {
         std.json.Bad { .. } => return .None
     }
     let req_id = json_opt_u64(cur, "req_id")
-    if kind == "ping" {
-        let seq = try { cur.field("seq")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
-        .Some(.Ping(seq))
-    } else if kind == "pong" {
-        let seq = try { cur.field("seq")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
-        .Some(.Pong(seq))
-    } else if kind == "policy_applied" {
+    match kind {
+        "ping" | "pong" => decode_ping_msg(kind, cur),
+        "policy_applied" | "policy_sync" | "clipboard" | "clipboard_sync" | "perm_req" | "perm_request" | "perm_reply" => decode_policy_msg(kind, cur, req_id),
+        "launch" | "launch_intent" | "force_stop" | "uninstall_pkg" | "clear_data" | "shell_exec" | "ui_dump" | "apps_req" => decode_request_msg(kind, cur, req_id),
+        "cmd_reply" | "composer_restart" | "install" | "install_apk" | "install_reply" => decode_reply_msg(kind, cur, req_id),
+        "logcat" | "logcat_req" | "logcat_reply" | "input_event" | "capture_req" | "capture_reply" => decode_log_capture_msg(kind, cur, req_id),
+        "notice" => decode_notice_msg(cur),
+        "apps" | "app_list" => decode_app_list_msg(cur),
+        _ => .None,
+    }
+}
+
+fn decode_ping_msg(kind: str, cur: std.json.Cursor) -> Option<BridgeMsg> {
+    let seq = try { cur.field("seq")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
+    if kind == "ping" { .Some(.Ping(seq)) } else { .Some(.Pong(seq)) }
+}
+
+fn decode_policy_msg(kind: str, cur: std.json.Cursor, req_id: u64) -> Option<BridgeMsg> {
+    if kind == "policy_applied" {
         let ok = try { cur.field("ok")?.as_bool()? } catch { std.json.Bad { .. } => return .None }
         let error = json_opt_str(cur, "error") ?? ""
         .Some(.PolicyApplied { ok: ok, error: error })
@@ -856,16 +839,20 @@ pub fn decode_bridge_msg(line: str) -> Option<BridgeMsg> {
         let text = try { cur.field("text")?.as_str()? } catch { std.json.Bad { .. } => return .None }
         .Some(.ClipboardSync { text: text, req_id: req_id })
     } else if kind == "perm_req" || kind == "perm_request" {
-        let req_id = try { cur.field("req_id")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
+        let perm_req_id = try { cur.field("req_id")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
         let pstr = try { cur.field("perm")?.as_str()? } catch { std.json.Bad { .. } => return .None }
         let perm = decode_permission(pstr) ?? return .None
-        .Some(.PermRequest { req_id: req_id, perm: perm })
-    } else if kind == "perm_reply" {
-        let req_id = try { cur.field("req_id")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
+        .Some(.PermRequest { req_id: perm_req_id, perm: perm })
+    } else {
+        let reply_req_id = try { cur.field("req_id")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
         let granted = try { cur.field("granted")?.as_bool()? } catch { std.json.Bad { .. } => return .None }
         let reason = json_opt_str(cur, "reason") ?? ""
-        .Some(.PermReply { req_id: req_id, granted: granted, reason: reason })
-    } else if kind == "launch" || kind == "launch_intent" {
+        .Some(.PermReply { req_id: reply_req_id, granted: granted, reason: reason })
+    }
+}
+
+fn decode_request_msg(kind: str, cur: std.json.Cursor, req_id: u64) -> Option<BridgeMsg> {
+    if kind == "launch" || kind == "launch_intent" {
         let pkg = json_opt_package(cur) ?? return .None
         let activity = json_opt_str(cur, "activity") ?? ""
         let uri = json_opt_str(cur, "uri") ?? ""
@@ -884,9 +871,13 @@ pub fn decode_bridge_msg(line: str) -> Option<BridgeMsg> {
         .Some(.ShellExec { req_id: req_id, command: command, timeout_ms: clamp_u32(json_opt_u64(cur, "timeout_ms")) })
     } else if kind == "ui_dump" {
         .Some(.UiDump { req_id: req_id })
-    } else if kind == "apps_req" {
+    } else {
         .Some(.AppsReq { req_id: req_id })
-    } else if kind == "cmd_reply" {
+    }
+}
+
+fn decode_reply_msg(kind: str, cur: std.json.Cursor, req_id: u64) -> Option<BridgeMsg> {
+    if kind == "cmd_reply" {
         let ok = try { cur.field("ok")?.as_bool()? } catch { std.json.Bad { .. } => return .None }
         let output = json_opt_str(cur, "output") ?? ""
         let error = json_opt_str(cur, "error") ?? ""
@@ -900,12 +891,16 @@ pub fn decode_bridge_msg(line: str) -> Option<BridgeMsg> {
         let path = try { cur.field("path")?.as_str()? } catch { std.json.Bad { .. } => return .None }
         let replace = try { cur.field("replace")?.as_bool()? } catch { std.json.Bad { .. } => false }
         .Some(.InstallApk { req_id: req_id, path: path, replace: replace })
-    } else if kind == "install_reply" {
+    } else {
         let ok = try { cur.field("ok")?.as_bool()? } catch { std.json.Bad { .. } => return .None }
         let pkg = json_opt_package(cur) ?? ""
         let error = json_opt_str(cur, "error") ?? ""
         .Some(.InstallReply { req_id: req_id, ok: ok, package_id: pkg, error: error })
-    } else if kind == "logcat" || kind == "logcat_req" {
+    }
+}
+
+fn decode_log_capture_msg(kind: str, cur: std.json.Cursor, req_id: u64) -> Option<BridgeMsg> {
+    if kind == "logcat" || kind == "logcat_req" {
         let lines = try { cur.field("lines")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
         let tag = json_opt_str(cur, "tag") ?? ""
         .Some(.LogcatReq { req_id: req_id, lines: clamp_u32(lines), tag: tag, pid: clamp_u32(json_opt_u64(cur, "pid")) })
@@ -925,52 +920,54 @@ pub fn decode_bridge_msg(line: str) -> Option<BridgeMsg> {
     } else if kind == "capture_req" {
         let path = try { cur.field("path")?.as_str()? } catch { std.json.Bad { .. } => return .None }
         .Some(.CaptureReq { req_id: req_id, path: path })
-    } else if kind == "capture_reply" {
+    } else {
         let ok = try { cur.field("ok")?.as_bool()? } catch { std.json.Bad { .. } => return .None }
         let error = json_opt_str(cur, "error") ?? ""
         .Some(.CaptureReply { req_id: req_id, ok: ok, error: error })
-    } else if kind == "notice" {
-        let pkg = json_opt_package(cur) ?? ""
-        let title = json_opt_str(cur, "title") ?? ""
-        let body = json_opt_str(cur, "body") ?? ""
-        .Some(.Notice(BridgeNotice {
-            package_id: pkg
-            title: title
-            body: body
-        }))
-    } else if kind == "apps" || kind == "app_list" {
-        let items = try {
-            cur.field("items")?
-        } catch {
-            std.json.Bad { .. } => try { cur.field("apps")? } catch { std.json.Bad { .. } => return .None }
-        }
-        let apps: Vec<AndroidApp> = []
-        while apps.len() < MAX_APP_LIST_LEN {
-            let elem = try {
-                items.next_elem()?
-            } catch {
-                std.json.Bad { .. } => return .None
-            }
-            if elem is .Some(item) {
-                let pkg = json_opt_package(item) ?? return .None
-                let label = json_opt_str(item, "label") ?? ""
-                let activity = json_opt_str(item, "activity") ?? ""
-                apps.push(AndroidApp {
-                    package_id: pkg
-                    label: label
-                    activity: activity
-                })
-            } else {
-                break
-            }
-        }
-        .Some(.AppList(apps))
-    } else {
-        .None
     }
 }
 
-fn json_opt_str(cur: std.json.Cursor, key: str) -> Option<str> {
+fn decode_notice_msg(cur: std.json.Cursor) -> Option<BridgeMsg> {
+    let pkg = json_opt_package(cur) ?? ""
+    let title = json_opt_str(cur, "title") ?? ""
+    let body = json_opt_str(cur, "body") ?? ""
+    .Some(.Notice(BridgeNotice {
+        package_id: pkg
+        title: title
+        body: body
+    }))
+}
+
+fn decode_app_list_msg(cur: std.json.Cursor) -> Option<BridgeMsg> {
+    let items = try {
+        cur.field("items")?
+    } catch {
+        std.json.Bad { .. } => try { cur.field("apps")? } catch { std.json.Bad { .. } => return .None }
+    }
+    let apps: Vec<AndroidApp> = []
+    while apps.len() < MAX_APP_LIST_LEN {
+        let elem = try {
+            items.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .None
+        }
+        if elem is .Some(item) {
+            let pkg = json_opt_package(item) ?? return .None
+            let label = json_opt_str(item, "label") ?? ""
+            let activity = json_opt_str(item, "activity") ?? ""
+            apps.push(AndroidApp {
+                package_id: pkg
+                label: label
+                activity: activity
+            })
+        } else {
+            break
+        }
+    }
+    .Some(.AppList(apps))
+}
+
+pub fn json_opt_str(cur: std.json.Cursor, key: str) -> Option<str> {
     try {
         .Some(cur.field(key)?.as_str()?)
     } catch {
