@@ -1,14 +1,6 @@
 // `droid_cli`: live multi-process end-to-end proof suite.
 namespace droid_cli
 
-priv fn say(msg: str) needs { std.sys.Stdio } {
-    let _ = try {
-        let line = "${msg}\n"
-        std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
-        true
-    } catch { _ => false }
-}
-
 priv fn ctrl_call(sock: str, req: droid_driver.CtrlRequest) -> Option<droid_driver.CtrlResponse> needs { droid_sys.Sys } {
     try {
         .Some(droid_driver.ControlClient.call(sock, req)?)
@@ -60,17 +52,17 @@ priv fn spawn_bg(exe: str, sub_args: str, pidfile: str) -> Option<i32> needs { s
         let rcmd = std.sys.argv_command(rargv)
         let _ro = try { std.sys.Process.run(rcmd)? } catch {
             std.sys.IoError { .. } => {
-                say("spawn_bg readlink io err")
+                out_ln("spawn_bg readlink io err")
                 return .None
             }
             std.sys.Nonzero { .. } => {
-                say("spawn_bg readlink nonzero")
+                out_ln("spawn_bg readlink nonzero")
                 return .None
             }
         }
         let t = (try { std.sys.Fs.read_text(rf)? } catch {
             _ => {
-                say("spawn_bg readlink read failed")
+                out_ln("spawn_bg readlink read failed")
                 return .None
             }
         }).trim()
@@ -87,23 +79,23 @@ priv fn spawn_bg(exe: str, sub_args: str, pidfile: str) -> Option<i32> needs { s
         std.sys.Process.run(cmd)?
     } catch {
         std.sys.IoError { .. } => {
-            say("spawn_bg sh io err")
+            out_ln("spawn_bg sh io err")
             return .None
         }
         std.sys.Nonzero { .. } => {
-            say("spawn_bg sh nonzero")
+            out_ln("spawn_bg sh nonzero")
             return .None
         }
     }
     let s = (try { std.sys.Fs.read_text(pidfile)? } catch {
         _ => {
-            say("spawn_bg pidfile read failed")
+            out_ln("spawn_bg pidfile read failed")
             return .None
         }
     }).trim()
     let p = std.num.parse_i64(s) catch {
         _ => {
-            say("spawn_bg bad pid: '${s}'")
+            out_ln("spawn_bg bad pid: '${s}'")
             return .None
         }
     }
@@ -118,6 +110,262 @@ priv fn stop_pid(pid: i32) needs { droid_sys.Sys } {
             let _k9 = try { droid_sys.Sys.kill_pid(pid, 9)?; true } catch { _ => false }
         }
     }
+}
+
+priv fn proof_wait_daemon(ctrl_sock: str) -> bool needs { droid_sys.Sys, std.sys.Stdio } {
+    let ready = for _i in 0..80 {
+        if (ctrl_call(ctrl_sock, .Status) is .Some(resp)) {
+            if (resp.ok && resp.payload.contains("Running")) {
+                break true
+            }
+        }
+        droid_sys.Sys.sleep_ms(50)
+    } else {
+        false
+    }
+    if (!ready) {
+        out_ln("[FAIL] daemon did not reach Running state")
+        return false
+    }
+    out_ln("[PASS] daemon started in Running state")
+    true
+}
+
+priv fn proof_wait_client(ctrl_sock: str) -> bool needs { droid_sys.Sys, std.sys.Stdio } {
+    let connected = for _i in 0..100 {
+        if (ctrl_call(ctrl_sock, .Status) is .Some(resp)) {
+            if (resp.ok && resp.payload.contains("bridge=true") && !resp.payload.contains("frames=0")) {
+                break true
+            }
+        }
+        droid_sys.Sys.sleep_ms(50)
+    } else {
+        false
+    }
+    if (!connected) {
+        out_ln("[FAIL] demo-client did not connect bridge and commit initial frame")
+        return false
+    }
+    out_ln("[PASS] demo-client connected (Wayland + bridge) and committed initial frame")
+    true
+}
+
+priv fn proof_expect_ok(
+    ctrl_sock: str,
+    req: droid_driver.CtrlRequest,
+    rpc_fail: str,
+    bad_prefix: str
+) -> bool needs { droid_sys.Sys, std.sys.Stdio } {
+    if (ctrl_call(ctrl_sock, req) is .Some(r)) {
+        if (!r.ok) {
+            out_ln("${bad_prefix}${r.error}")
+            return false
+        }
+        true
+    } else {
+        out_ln(rpc_fail)
+        false
+    }
+}
+
+priv fn proof_expect_refused(
+    ctrl_sock: str,
+    req: droid_driver.CtrlRequest,
+    refused_msg: str,
+    rpc_fail: str
+) -> bool needs { droid_sys.Sys, std.sys.Stdio } {
+    if (ctrl_call(ctrl_sock, req) is .Some(r)) {
+        if (r.ok) {
+            out_ln(refused_msg)
+            return false
+        }
+        true
+    } else {
+        out_ln(rpc_fail)
+        false
+    }
+}
+
+priv fn proof_expect_payload(
+    ctrl_sock: str,
+    req: droid_driver.CtrlRequest,
+    needle: str,
+    rpc_fail: str,
+    bad_prefix: str
+) -> bool needs { droid_sys.Sys, std.sys.Stdio } {
+    if (ctrl_call(ctrl_sock, req) is .Some(r)) {
+        if (!r.ok || !r.payload.contains(needle)) {
+            out_ln("${bad_prefix}${r.payload}")
+            return false
+        }
+        true
+    } else {
+        out_ln(rpc_fail)
+        false
+    }
+}
+
+priv fn proof_install(ctrl_sock: str, apk_path: str) -> bool needs { droid_sys.Sys, std.sys.Stdio } {
+    if (!proof_expect_ok(
+        ctrl_sock,
+        .Install { path: apk_path.clone(), replace: true },
+        "[FAIL] Install RPC failed",
+        "[FAIL] Install rejected: "
+    )) {
+        return false
+    }
+    out_ln("[PASS] Install APK succeeded")
+    true
+}
+
+priv fn proof_launch(ctrl_sock: str) -> bool needs { droid_sys.Sys, std.sys.Stdio } {
+    if (!proof_expect_ok(
+        ctrl_sock,
+        .Launch { package_id: "com.blood.demo", activity: ".MainActivity", uri: "" },
+        "[FAIL] Launch RPC failed",
+        "[FAIL] Launch rejected: "
+    )) {
+        return false
+    }
+    droid_sys.Sys.sleep_ms(100)
+    out_ln("[PASS] Launch com.blood.demo/.MainActivity succeeded")
+    true
+}
+
+priv fn proof_capture_initial(ctrl_sock: str, shot_1: str) -> bool needs { droid_sys.Sys, std.sys.Fs, std.sys.Stdio } {
+    if (ctrl_call(ctrl_sock, .Screenshot { path: shot_1.clone() }) is .Some(s1)) {
+        if (!s1.ok || !file_exists(shot_1)) {
+            out_ln("[FAIL] Screenshot 1 failed: ${s1.error}")
+            return false
+        }
+        out_ln("[PASS] captured initial screenshot ${shot_1} (${s1.payload})")
+        true
+    } else {
+        out_ln("[FAIL] Screenshot 1 RPC failed")
+        false
+    }
+}
+
+priv fn proof_inject_input(ctrl_sock: str) -> bool needs { droid_sys.Sys, std.sys.Stdio } {
+    if (!proof_expect_ok(ctrl_sock, .Tap { x: 180, y: 320 }, "[FAIL] Tap RPC failed", "[FAIL] Tap rejected: ")) {
+        return false
+    }
+    if (!proof_expect_ok(ctrl_sock, .TypeText { text: "hello" }, "[FAIL] TypeText RPC failed", "[FAIL] TypeText rejected: ")) {
+        return false
+    }
+    droid_sys.Sys.sleep_ms(200)
+    true
+}
+
+priv fn proof_capture_after_input(ctrl_sock: str, shot_1: str, shot_2: str) -> bool needs { droid_sys.Sys, std.sys.Fs, std.sys.Stdio } {
+    if (ctrl_call(ctrl_sock, .Screenshot { path: shot_2.clone() }) is .Some(s2)) {
+        if (!s2.ok || !file_exists(shot_2)) {
+            out_ln("[FAIL] Screenshot 2 failed: ${s2.error}")
+            return false
+        }
+        if (!file_diff_bytes(shot_1, shot_2)) {
+            out_ln("[FAIL] screenshots 01_initial.png and 02_after_input.png are identical")
+            return false
+        }
+        out_ln("[PASS] input produced visually distinct screenshot ${shot_2}")
+        true
+    } else {
+        out_ln("[FAIL] Screenshot 2 RPC failed")
+        false
+    }
+}
+
+priv fn proof_firewall_and_clipboard(ctrl_sock: str) -> bool needs { droid_sys.Sys, std.sys.Stdio } {
+    if (!proof_expect_payload(
+        ctrl_sock,
+        .Status,
+        "firewall=unrestricted",
+        "[FAIL] Status before firewall checks failed",
+        "[FAIL] Firewall should default to unrestricted, got: "
+    )) {
+        return false
+    }
+    let _cd = ctrl_call(ctrl_sock, .FirewallSet { perm: .Camera, allow: false })
+    if (!proof_expect_payload(
+        ctrl_sock,
+        .FirewallGet,
+        "camera=false",
+        "[FAIL] FirewallGet after deny failed",
+        "[FAIL] Firewall camera should be denied after deny, got: "
+    )) {
+        return false
+    }
+    let _ca = ctrl_call(ctrl_sock, .FirewallSet { perm: .Camera, allow: true })
+    if (!proof_expect_payload(
+        ctrl_sock,
+        .FirewallGet,
+        "camera=true",
+        "[FAIL] FirewallGet after allow failed",
+        "[FAIL] Firewall camera should be allowed after allow, got: "
+    )) {
+        return false
+    }
+    let _bd = ctrl_call(ctrl_sock, .FirewallSet { perm: .Clipboard, allow: false })
+    if (!proof_expect_refused(
+        ctrl_sock,
+        .ClipboardGet,
+        "[FAIL] ClipboardGet MUST be refused while clipboard is denied",
+        "[FAIL] denied ClipboardGet RPC failed"
+    )) {
+        return false
+    }
+    let _ba = ctrl_call(ctrl_sock, .FirewallSet { perm: .Clipboard, allow: true })
+    if (!proof_expect_ok(
+        ctrl_sock,
+        .ClipboardGet,
+        "[FAIL] allowed ClipboardGet RPC failed",
+        "[FAIL] ClipboardGet should work after allow: "
+    )) {
+        return false
+    }
+    out_ln("[PASS] Firewall unrestricted default, deny, and allow verified")
+    true
+}
+
+priv fn proof_freeze_thaw(ctrl_sock: str) -> bool needs { droid_sys.Sys, std.sys.Stdio } {
+    if (!proof_expect_ok(ctrl_sock, .Freeze, "[FAIL] Freeze RPC failed", "[FAIL] Freeze failed: ")) {
+        return false
+    }
+    if (!proof_expect_refused(
+        ctrl_sock,
+        .Tap { x: 180, y: 320 },
+        "[FAIL] Tap MUST be rejected while Frozen",
+        "[FAIL] Frozen Tap RPC failed unexpectedly"
+    )) {
+        return false
+    }
+    if (!proof_expect_ok(ctrl_sock, .Thaw, "[FAIL] Thaw RPC failed", "[FAIL] Thaw failed: ")) {
+        return false
+    }
+    out_ln("[PASS] Freeze rejected Tap and Thaw restored Running")
+    true
+}
+
+priv fn proof_logcat(ctrl_sock: str) -> bool needs { droid_sys.Sys, std.sys.Stdio } {
+    if (ctrl_call(ctrl_sock, .Logcat { lines: 20, tag: "", pid: 0 }) is .Some(r)) {
+        if (!r.ok || !r.payload.contains("installed") || !r.payload.contains("launched")) {
+            out_ln("[FAIL] Logcat missing expected entries: ${r.payload}")
+            return false
+        }
+        out_ln("[PASS] Logcat returned real bridge entries")
+        true
+    } else {
+        out_ln("[FAIL] Logcat RPC failed")
+        false
+    }
+}
+
+priv fn proof_down(ctrl_sock: str) -> bool needs { droid_sys.Sys, std.sys.Stdio } {
+    if (!proof_expect_ok(ctrl_sock, .Down, "[FAIL] Down RPC failed", "[FAIL] Down failed: ")) {
+        return false
+    }
+    out_ln("[PASS] proof-suite completed cleanly")
+    true
 }
 
 pub fn run_proof_suite(exe: str, out_dir: str) -> u8 needs { droid_sys.Sys, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
@@ -135,245 +383,56 @@ pub fn run_proof_suite(exe: str, out_dir: str) -> u8 needs { droid_sys.Sys, std.
     // 1. Spawn daemon process
     let daemon_opt = spawn_bg(exe, "up --demo --run-dir ${q_run_dir} --width 360 --height 640", "${out_dir}/daemon.pid")
     let .Some(daemon_pid) = daemon_opt else {
-        say("[FAIL] failed to spawn daemon process")
+        out_ln("[FAIL] failed to spawn daemon process")
         return 1
     }
     defer {
         let _d = ctrl_call(ctrl_sock, .Down)
         stop_pid(daemon_pid)
     }
-
-    // Wait for ctrl.sock to come up and report Running
-    let ready = for _i in 0..80 {
-        if (ctrl_call(ctrl_sock, .Status) is .Some(resp)) {
-            if (resp.ok && resp.payload.contains("Running")) {
-                break true
-            }
-        }
-        droid_sys.Sys.sleep_ms(50)
-    } else {
-        false
-    }
-    if (!ready) {
-        say("[FAIL] daemon did not reach Running state")
+    if (!proof_wait_daemon(ctrl_sock)) {
         return 1
     }
-    say("[PASS] daemon started in Running state")
 
     // 2. Spawn demo-client process
     let client_opt = spawn_bg(exe, "demo-client --run-dir ${q_run_dir} --width 360 --height 640", "${out_dir}/client.pid")
     let .Some(client_pid) = client_opt else {
-        say("[FAIL] failed to spawn demo-client process")
+        out_ln("[FAIL] failed to spawn demo-client process")
         return 1
     }
     defer {
         stop_pid(client_pid)
     }
+    if (!proof_wait_client(ctrl_sock)) {
+        return 1
+    }
 
-    // Wait for bridge connection + at least 1 committed Wayland frame
-    let connected = for _i in 0..100 {
-        if (ctrl_call(ctrl_sock, .Status) is .Some(resp)) {
-            if (resp.ok && resp.payload.contains("bridge=true") && !resp.payload.contains("frames=0")) {
-                break true
-            }
-        }
-        droid_sys.Sys.sleep_ms(50)
-    } else {
-        false
-    }
-    if (!connected) {
-        say("[FAIL] demo-client did not connect bridge and commit initial frame")
+    if (!proof_install(ctrl_sock, apk_path)) {
         return 1
     }
-    say("[PASS] demo-client connected (Wayland + bridge) and committed initial frame")
-
-    // 3. Install APK
-    let inst_opt = ctrl_call(ctrl_sock, .Install { path: apk_path, replace: true })
-    let .Some(inst) = inst_opt else {
-        say("[FAIL] Install RPC failed")
+    if (!proof_launch(ctrl_sock)) {
         return 1
     }
-    if (!inst.ok) {
-        say("[FAIL] Install rejected: ${inst.error}")
+    if (!proof_capture_initial(ctrl_sock, shot_1)) {
         return 1
     }
-    say("[PASS] Install APK succeeded")
-
-    // 4. Launch app
-    let launch_opt = ctrl_call(ctrl_sock, .Launch { package_id: "com.blood.demo", activity: ".MainActivity", uri: "" })
-    let .Some(launch) = launch_opt else {
-        say("[FAIL] Launch RPC failed")
+    if (!proof_inject_input(ctrl_sock)) {
         return 1
     }
-    if (!launch.ok) {
-        say("[FAIL] Launch rejected: ${launch.error}")
+    if (!proof_capture_after_input(ctrl_sock, shot_1, shot_2)) {
         return 1
     }
-    droid_sys.Sys.sleep_ms(100)
-    say("[PASS] Launch com.blood.demo/.MainActivity succeeded")
-
-    // 5. Capture initial screenshot
-    let s1_opt = ctrl_call(ctrl_sock, .Screenshot { path: shot_1.clone() })
-    let .Some(s1) = s1_opt else {
-        say("[FAIL] Screenshot 1 RPC failed")
+    if (!proof_firewall_and_clipboard(ctrl_sock)) {
         return 1
     }
-    if (!s1.ok || !file_exists(shot_1)) {
-        say("[FAIL] Screenshot 1 failed: ${s1.error}")
+    if (!proof_freeze_thaw(ctrl_sock)) {
         return 1
     }
-    say("[PASS] captured initial screenshot ${shot_1} (${s1.payload})")
-
-    // 6. Inject Tap + TypeText and capture second screenshot
-    let t1_opt = ctrl_call(ctrl_sock, .Tap { x: 180, y: 320 })
-    let .Some(t1) = t1_opt else {
-        say("[FAIL] Tap RPC failed")
+    if (!proof_logcat(ctrl_sock)) {
         return 1
     }
-    if (!t1.ok) {
-        say("[FAIL] Tap rejected: ${t1.error}")
+    if (!proof_down(ctrl_sock)) {
         return 1
     }
-    let k1_opt = ctrl_call(ctrl_sock, .TypeText { text: "hello" })
-    let .Some(k1) = k1_opt else {
-        say("[FAIL] TypeText RPC failed")
-        return 1
-    }
-    if (!k1.ok) {
-        say("[FAIL] TypeText rejected: ${k1.error}")
-        return 1
-    }
-    droid_sys.Sys.sleep_ms(200)
-
-    let s2_opt = ctrl_call(ctrl_sock, .Screenshot { path: shot_2.clone() })
-    let .Some(s2) = s2_opt else {
-        say("[FAIL] Screenshot 2 RPC failed")
-        return 1
-    }
-    if (!s2.ok || !file_exists(shot_2)) {
-        say("[FAIL] Screenshot 2 failed: ${s2.error}")
-        return 1
-    }
-    if (!file_diff_bytes(shot_1, shot_2)) {
-        say("[FAIL] screenshots 01_initial.png and 02_after_input.png are identical")
-        return 1
-    }
-    say("[PASS] input produced visually distinct screenshot ${shot_2}")
-
-    // 7. Firewall unrestricted by default -> deny -> check -> allow -> check
-    let fw0 = ctrl_call(ctrl_sock, .Status)
-    if (fw0 is .Some(r)) {
-        if (!r.ok || !r.payload.contains("firewall=unrestricted")) {
-            say("[FAIL] Firewall should default to unrestricted, got: ${r.payload}")
-            return 1
-        }
-    } else {
-        say("[FAIL] Status before firewall checks failed")
-        return 1
-    }
-    let _cd = ctrl_call(ctrl_sock, .FirewallSet { perm: .Camera, allow: false })
-    let fw1 = ctrl_call(ctrl_sock, .FirewallGet)
-    if (fw1 is .Some(r)) {
-        if (!r.ok || !r.payload.contains("camera=false")) {
-            say("[FAIL] Firewall camera should be denied after deny, got: ${r.payload}")
-            return 1
-        }
-    } else {
-        say("[FAIL] FirewallGet after deny failed")
-        return 1
-    }
-    let _ca = ctrl_call(ctrl_sock, .FirewallSet { perm: .Camera, allow: true })
-    let fw2 = ctrl_call(ctrl_sock, .FirewallGet)
-    if (fw2 is .Some(r)) {
-        if (!r.ok || !r.payload.contains("camera=true")) {
-            say("[FAIL] Firewall camera should be allowed after allow, got: ${r.payload}")
-            return 1
-        }
-    } else {
-        say("[FAIL] FirewallGet after allow failed")
-        return 1
-    }
-    let _bd = ctrl_call(ctrl_sock, .FirewallSet { perm: .Clipboard, allow: false })
-    let cb0 = ctrl_call(ctrl_sock, .ClipboardGet)
-    if (cb0 is .Some(r)) {
-        if (r.ok) {
-            say("[FAIL] ClipboardGet MUST be refused while clipboard is denied")
-            return 1
-        }
-    } else {
-        say("[FAIL] denied ClipboardGet RPC failed")
-        return 1
-    }
-    let _ba = ctrl_call(ctrl_sock, .FirewallSet { perm: .Clipboard, allow: true })
-    let cb1 = ctrl_call(ctrl_sock, .ClipboardGet)
-    if (cb1 is .Some(r)) {
-        if (!r.ok) {
-            say("[FAIL] ClipboardGet should work after allow: ${r.error}")
-            return 1
-        }
-    } else {
-        say("[FAIL] allowed ClipboardGet RPC failed")
-        return 1
-    }
-    say("[PASS] Firewall unrestricted default, deny, and allow verified")
-
-    // 8. Freeze -> Tap MUST be rejected -> Thaw
-    let frz = ctrl_call(ctrl_sock, .Freeze)
-    if (frz is .Some(r)) {
-        if (!r.ok) {
-            say("[FAIL] Freeze failed: ${r.error}")
-            return 1
-        }
-    } else {
-        say("[FAIL] Freeze RPC failed")
-        return 1
-    }
-    let frozen_tap = ctrl_call(ctrl_sock, .Tap { x: 180, y: 320 })
-    if (frozen_tap is .Some(r)) {
-        if (r.ok) {
-            say("[FAIL] Tap MUST be rejected while Frozen")
-            return 1
-        }
-    } else {
-        say("[FAIL] Frozen Tap RPC failed unexpectedly")
-        return 1
-    }
-    let thw = ctrl_call(ctrl_sock, .Thaw)
-    if (thw is .Some(r)) {
-        if (!r.ok) {
-            say("[FAIL] Thaw failed: ${r.error}")
-            return 1
-        }
-    } else {
-        say("[FAIL] Thaw RPC failed")
-        return 1
-    }
-    say("[PASS] Freeze rejected Tap and Thaw restored Running")
-
-    // 9. Logcat over bridge.sock
-    let lc = ctrl_call(ctrl_sock, .Logcat { lines: 20, tag: "", pid: 0 })
-    if (lc is .Some(r)) {
-        if (!r.ok || !r.payload.contains("installed") || !r.payload.contains("launched")) {
-            say("[FAIL] Logcat missing expected entries: ${r.payload}")
-            return 1
-        }
-    } else {
-        say("[FAIL] Logcat RPC failed")
-        return 1
-    }
-    say("[PASS] Logcat returned real bridge entries")
-
-    // 10. Down
-    let dn = ctrl_call(ctrl_sock, .Down)
-    if (dn is .Some(r)) {
-        if (!r.ok) {
-            say("[FAIL] Down failed: ${r.error}")
-            return 1
-        }
-    } else {
-        say("[FAIL] Down RPC failed")
-        return 1
-    }
-    say("[PASS] proof-suite completed cleanly")
     0
 }
