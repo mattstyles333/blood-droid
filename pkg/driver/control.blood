@@ -637,9 +637,8 @@ pub fn ControlServer.close(move s: ControlServer) needs { droid_sys.Sys } {
 
 /// CLI-side Unix domain control socket client.
 // bandage-ignore-next-line unused-type -- zero-field namespace carrier for static methods
-pub struct ControlClient {
-    pub sock_path: str
-}
+@derive(Copy)
+pub struct ControlClient {}
 
 /// Send one request to `sock_path` and decode the response.
 pub fn ControlClient.call(sock_path: str, req: CtrlRequest) -> CtrlResponse needs { droid_sys.Sys } fails { CtrlError } {

@@ -109,6 +109,9 @@ fn socket_env_conn(host_name: str, token: Option<str>) -> Option<TearConn> needs
     if std.sys.Env.var("TEAR_SOCKET") is .Some(sock_val) {
         if !sock_val.is_empty() {
             let conn = connect_tear_socket(sock_val)
+            if conn.is_stdio {
+                return .Some(conn)
+            }
             if !conn.send(tear_hello_line(host_name, token)) {
                 return .Some(stdio_conn())
             }
