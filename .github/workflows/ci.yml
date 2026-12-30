@@ -19,6 +19,9 @@ env:
   # Blood 0.0.28 linux-x86_64 archive, same pin as the Dockerfile.
   BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
   BLOOD_CC: clang
+  BANDAGE_VERSION: "0.3.0"
+  # bandage v0.3.0 bandage-linux-x86_64.tar.gz
+  BANDAGE_SHA256: 4636d90674c002607208c80a74270d73a7b91409bac55cf9865ee30db2a3e6b3
 
 jobs:
   check-and-build:
@@ -46,6 +49,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/blood"
           tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Install Bandage (SHA-256 verified)
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/bandage.tar.gz" \
+            "https://github.com/anveld-dev/bandage/releases/download/v${BANDAGE_VERSION}/bandage-linux-x86_64.tar.gz"
+          echo "${BANDAGE_SHA256}  $RUNNER_TEMP/bandage.tar.gz" | sha256sum --strict -c -
+          mkdir -p "$RUNNER_TEMP/bandage"
+          tar -xzf "$RUNNER_TEMP/bandage.tar.gz" -C "$RUNNER_TEMP/bandage"
+          test -x "$RUNNER_TEMP/bandage/bandage"
+          echo "$RUNNER_TEMP/bandage" >> "$GITHUB_PATH"
       - uses: actions/cache@v4
         with:
           path: ~/.cache/blood
@@ -59,6 +71,7 @@ jobs:
           blood pkg fetch
           blood check .
           blood lint .
+          bandage --fail-on warn --format github .
       - name: Build
         run: |
           mkdir -p build

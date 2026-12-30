@@ -8,6 +8,7 @@ Standalone, zero-QEMU Blood `0.0.28` Android container runtime and headless APK 
 - `Dockerfile` — SHA-256 pinned multi-stage build (`toolchain` → `check` → `build` → `prove`)
 - `.github/workflows/` — GitHub Actions CI and release; the Docker stages run the same checks locally (`docker build --target prove .`)
 - `tools/blood.sh` — wrapper pinning Blood `0.0.28` and `BLOOD_CC`
+- `bandage.toml` — Bandage checks, complexity/duplication limits, and package boundary rules
 - `pkg/sys` (`droid_sys`) — C Linux syscall shim (`pkg/sys/c/sys_linux.c`, `bd_*`) + `service Sys` (`Sys.Live` + `Sys.Fake`)
 - `pkg/wayland` (`droid_wayland`) — pure-Blood headless Wayland wire server/client (`wl_shm`, `SCM_RIGHTS`, `xdg_wm_base`, `wl_seat`) + PNG capture
 - `pkg/runtime` (`droid_runtime`) — Android container supervisor (`cgroup v2` freeze/thaw, namespaces), bridge & permission firewall
@@ -21,8 +22,11 @@ Standalone, zero-QEMU Blood `0.0.28` Android container runtime and headless APK 
 ```sh
 ./tools/blood.sh pkg lock && ./tools/blood.sh pkg fetch
 ./tools/blood.sh check . && ./tools/blood.sh lint .
+bandage --fail-on warn .
 ./tools/blood.sh build droid_cli.main -o build/blood-droid
 ./tools/blood.sh build droid_tear.main -o build/blood-droid-tear
+bandage trace --cut <sym>        # check what removing a definition touches
+bandage lint --fix --dry-run .   # preview safe lint fixes
 ```
 
 ## Hard Rules
@@ -32,4 +36,5 @@ Standalone, zero-QEMU Blood `0.0.28` Android container runtime and headless APK 
 - All Wayland `wl_shm` reads are bounds-checked (`offset + stride * height <= pool_size`, `dmabuf <= 64 MiB`).
 - Firewall is unrestricted by default (matching Waydroid and stock Android). Opt in with `blood-droid up --firewall strict` (`camera`, `mic`, `gps`, `clipboard`, `contacts` denied) or `blood-droid firewall <perm> deny`; denied permissions are enforced inside Android.
 - While container is `Frozen`, `Stopped`, or `Crashed`, no input or launch intents are delivered.
-- Keep commits small, run `./tools/blood.sh check .` and `./tools/blood.sh lint .`, never pass `--no-verify`.
+- Keep commits small, run `./tools/blood.sh check .`, `./tools/blood.sh lint .`, and `bandage --fail-on warn .`, never pass `--no-verify`.
+- Every `// bandage-ignore-next-line <rule>` needs a `-- <reason>`; keep `bandage.toml` boundaries and limits intact.

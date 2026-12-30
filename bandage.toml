@@ -1,0 +1,34 @@
+# Bandage v0.3.0 configuration for the blood-droid workspace.
+
+closed_world = true
+
+[rules]
+missing-suppression-reason = "warn"
+stale-suppression = "warn"
+
+[complexity]
+max = 35
+
+[duplication]
+threshold = 5.0
+
+# Package DAG: droid_cli / droid_tear -> droid_driver -> droid_runtime / droid_wayland -> droid_sys.
+[[boundary]]
+from = "droid_sys"
+deny = ["droid_wayland", "droid_runtime", "droid_driver", "droid_tear", "droid_cli"]
+
+[[boundary]]
+from = "droid_wayland"
+deny = ["droid_runtime", "droid_driver", "droid_tear", "droid_cli"]
+
+[[boundary]]
+from = "droid_runtime"
+deny = ["droid_wayland", "droid_driver", "droid_tear", "droid_cli"]
+
+[[boundary]]
+from = "droid_driver"
+deny = ["droid_wayland", "droid_tear", "droid_cli"]
+
+[[boundary]]
+from = "droid_tear"
+deny = ["droid_driver", "droid_cli"]

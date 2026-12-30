@@ -108,14 +108,7 @@ pub fn encode_request(req: CtrlRequest) -> str {
         },
         .Swipe { x1, y1, x2, y2, steps } => {
             push_json_str(mut out, "swipe")
-            out.push_str(",\"x1\":")
-            out.push_i64(x1.to_i64())
-            out.push_str(",\"y1\":")
-            out.push_i64(y1.to_i64())
-            out.push_str(",\"x2\":")
-            out.push_i64(x2.to_i64())
-            out.push_str(",\"y2\":")
-            out.push_i64(y2.to_i64())
+            droid_runtime.json_push_rect(mut out, x1.to_i64(), y1.to_i64(), x2.to_i64(), y2.to_i64())
             out.push_str(",\"steps\":")
             out.push_u64(steps.to_u64())
         },
@@ -195,14 +188,6 @@ pub fn encode_request(req: CtrlRequest) -> str {
     }
     out.push_str("}\n")
     out.to_str() catch { std.Malformed { .. } => "{\"cmd\":\"status\"}\n" }
-}
-
-priv fn opt_str(cur: std.json.Cursor, key: str) -> Option<str> {
-    try {
-        .Some(cur.field(key)?.as_str()?)
-    } catch {
-        std.json.Bad { .. } => .None
-    }
 }
 
 priv fn req_str(cur: std.json.Cursor, key: str, field: str) -> str fails { CtrlError } {
@@ -323,7 +308,7 @@ priv fn decode_ctrl_guest(cur: std.json.Cursor, cmd: str) -> Option<CtrlRequest>
     }
     if (cmd == "logcat") {
         let lines = req_u64_default(cur, "lines", 200)
-        let tag = opt_str(cur, "tag") ?? ""
+        let tag = droid_runtime.json_opt_str(cur, "tag") ?? ""
         let pid = req_u64_default(cur, "pid", 0)
         return .Some(.Logcat { lines: saturate_u32(lines), tag: tag, pid: saturate_u32(pid) })
     }

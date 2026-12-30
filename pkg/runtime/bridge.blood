@@ -518,6 +518,17 @@ fn json_push_escaped(mut out: std.bytes.Bytes, s: str) {
     std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: true, escape_non_ascii: false })
 }
 
+pub fn json_push_rect(mut out: std.bytes.Bytes, x1: i64, y1: i64, x2: i64, y2: i64) {
+    out.push_str(",\"x1\":")
+    out.push_i64(x1)
+    out.push_str(",\"y1\":")
+    out.push_i64(y1)
+    out.push_str(",\"x2\":")
+    out.push_i64(x2)
+    out.push_str(",\"y2\":")
+    out.push_i64(y2)
+}
+
 fn decode_permission(s: str) -> Option<Permission> {
     if s == "camera" {
         .Some(.Camera)
@@ -653,14 +664,7 @@ fn encode_bridge_msg_into(msg: BridgeMsg, mut out: std.bytes.Bytes) {
             push_head(mut out, "input_event", req_id)
             out.push_str(",\"kind\":")
             json_push_escaped(mut out, kind)
-            out.push_str(",\"x1\":")
-            out.push_i64(x1.to_i64())
-            out.push_str(",\"y1\":")
-            out.push_i64(y1.to_i64())
-            out.push_str(",\"x2\":")
-            out.push_i64(x2.to_i64())
-            out.push_str(",\"y2\":")
-            out.push_i64(y2.to_i64())
+            json_push_rect(mut out, x1.to_i64(), y1.to_i64(), x2.to_i64(), y2.to_i64())
             out.push_str(",\"text\":")
             json_push_escaped(mut out, text)
             out.push_str(",\"keycode\":")
