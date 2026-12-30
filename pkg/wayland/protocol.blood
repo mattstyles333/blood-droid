@@ -54,7 +54,6 @@ pub const WL_DISPLAY_EVT_DELETE_ID: u16 = 1
 // wl_registry opcodes.
 pub const WL_REGISTRY_REQ_BIND: u16 = 0
 pub const WL_REGISTRY_EVT_GLOBAL: u16 = 0
-pub const WL_REGISTRY_EVT_GLOBAL_REMOVE: u16 = 1
 
 // wl_callback opcodes.
 pub const WL_CALLBACK_EVT_DONE: u16 = 0
@@ -89,7 +88,6 @@ pub const WL_SURFACE_REQ_SET_OPAQUE_REGION: u16 = 4
 pub const WL_SURFACE_REQ_SET_INPUT_REGION: u16 = 5
 pub const WL_SURFACE_REQ_COMMIT: u16 = 6
 pub const WL_SURFACE_REQ_SET_BUFFER_SCALE: u16 = 8
-pub const WL_SURFACE_REQ_DAMAGE_BUFFER: u16 = 9
 
 // wl_output opcodes.
 pub const WL_OUTPUT_EVT_GEOMETRY: u16 = 0
@@ -110,14 +108,10 @@ pub const WL_DATA_DEVICE_MANAGER_REQ_GET_DATA_DEVICE: u16 = 1
 pub const WL_DATA_SOURCE_REQ_OFFER: u16 = 0
 pub const WL_DATA_SOURCE_REQ_DESTROY: u16 = 1
 pub const WL_DATA_SOURCE_REQ_SET_ACTIONS: u16 = 2
-pub const WL_DATA_SOURCE_EVT_TARGET: u16 = 0
-pub const WL_DATA_SOURCE_EVT_SEND: u16 = 1
 pub const WL_DATA_SOURCE_EVT_CANCELLED: u16 = 2
 pub const WL_DATA_DEVICE_REQ_START_DRAG: u16 = 0
 pub const WL_DATA_DEVICE_REQ_SET_SELECTION: u16 = 1
 pub const WL_DATA_DEVICE_REQ_RELEASE: u16 = 2
-pub const WL_DATA_DEVICE_EVT_DATA_OFFER: u16 = 0
-pub const WL_DATA_DEVICE_EVT_SELECTION: u16 = 5
 
 // wp_viewporter / wp_viewport opcodes.
 pub const WP_VIEWPORTER_REQ_DESTROY: u16 = 0
@@ -162,7 +156,6 @@ pub const XDG_TOPLEVEL_REQ_SET_APP_ID: u16 = 3
 pub const XDG_TOPLEVEL_REQ_SET_MAX_SIZE: u16 = 7
 pub const XDG_TOPLEVEL_REQ_SET_MIN_SIZE: u16 = 8
 pub const XDG_TOPLEVEL_EVT_CONFIGURE: u16 = 0
-pub const XDG_TOPLEVEL_EVT_CLOSE: u16 = 1
 
 // wl_seat opcodes & capability bits.
 pub const WL_SEAT_REQ_GET_POINTER: u16 = 0
@@ -170,9 +163,6 @@ pub const WL_SEAT_REQ_GET_KEYBOARD: u16 = 1
 pub const WL_SEAT_REQ_GET_TOUCH: u16 = 2
 pub const WL_SEAT_EVT_CAPABILITIES: u16 = 0
 pub const WL_SEAT_EVT_NAME: u16 = 1
-pub const WL_SEAT_CAP_POINTER: u32 = 1
-pub const WL_SEAT_CAP_KEYBOARD: u32 = 2
-pub const WL_SEAT_CAP_TOUCH: u32 = 4
 pub const WL_SEAT_CAP_ALL: u32 = 7
 pub const WL_SEAT_DEFAULT_NAME: str = "droid-seat0"
 
@@ -184,9 +174,6 @@ pub const WL_TOUCH_EVT_FRAME: u16 = 3
 
 // wl_pointer opcodes.
 pub const WL_POINTER_EVT_ENTER: u16 = 0
-pub const WL_POINTER_EVT_LEAVE: u16 = 1
-pub const WL_POINTER_EVT_MOTION: u16 = 2
-pub const WL_POINTER_EVT_BUTTON: u16 = 3
 pub const WL_POINTER_EVT_FRAME: u16 = 5
 
 // wl_keyboard opcodes & keymap format.
@@ -202,7 +189,6 @@ pub const MAX_SURFACE_DIM: u32 = 4096
 pub enum ObjectKind {
     Display
     Registry
-    Callback
     Compositor
     Region
     Shm
@@ -279,27 +265,6 @@ pub fn validate_viewport_dest(w: i32, h: i32) -> bool {
     true
 }
 
-// Convert Wayland ARGB8888/XRGB8888 (little-endian BGRA) or ABGR8888/XBGR8888 (little-endian RGBA) to RGBA8.
-pub fn bgra_to_rgba(src: [u8], format: u32) -> Vec<u8> {
-    let n = src.len()
-    let out = Vec.with_capacity(n)
-    let is_rgba_order = (format == WL_SHM_FORMAT_ABGR8888 || format == WL_SHM_FORMAT_XBGR8888)
-    let is_opaque = (format == WL_SHM_FORMAT_XRGB8888 || format == WL_SHM_FORMAT_XBGR8888)
-    let i: u64 = 0
-    while (i + 3 < n) {
-        let r = if (is_rgba_order) { src[i] } else { src[i + 2] }
-        let g = src[i + 1]
-        let b = if (is_rgba_order) { src[i + 2] } else { src[i] }
-        let a = if (is_opaque) { 255 } else { src[i + 3] }
-        out.push(r)
-        out.push(g)
-        out.push(b)
-        out.push(a)
-        i += 4
-    }
-    out
-}
-
 // Convert RGBA8 bytes to Wayland ARGB8888 (little-endian BGRA bytes).
 pub fn rgba_to_bgra(src: [u8]) -> Vec<u8> {
     let n = src.len()
@@ -315,45 +280,6 @@ pub fn rgba_to_bgra(src: [u8]) -> Vec<u8> {
         out.push(r)
         out.push(a)
         i += 4
-    }
-    out
-}
-
-// Pack tightly-packed RGBA rows from a strided ARGB/XRGB/ABGR/XBGR buffer.
-pub fn decode_strided_bgra_to_rgba(
-    src: [u8],
-    width: u32,
-    height: u32,
-    stride: u32,
-    format: u32
-) -> Vec<u8> {
-    let w = width.to_u64()
-    let h = height.to_u64()
-    let st = stride.to_u64()
-    let row_bytes = w * 4
-    let is_rgba_order = (format == WL_SHM_FORMAT_ABGR8888 || format == WL_SHM_FORMAT_XBGR8888)
-    let is_opaque = (format == WL_SHM_FORMAT_XRGB8888 || format == WL_SHM_FORMAT_XBGR8888)
-    let out = Vec.with_capacity(row_bytes * h)
-    for y in 0..h {
-        let row_off = y * st
-        for x in 0..w {
-            let p = row_off + x * 4
-            if (p + 3 < src.len()) {
-                let r = if (is_rgba_order) { src[p] } else { src[p + 2] }
-                let g = src[p + 1]
-                let b = if (is_rgba_order) { src[p + 2] } else { src[p] }
-                let a = if (is_opaque) { 255 } else { src[p + 3] }
-                out.push(r)
-                out.push(g)
-                out.push(b)
-                out.push(a)
-            } else {
-                out.push(0)
-                out.push(0)
-                out.push(0)
-                out.push(255)
-            }
-        }
     }
     out
 }
