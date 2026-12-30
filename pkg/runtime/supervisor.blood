@@ -20,10 +20,6 @@ pub struct Supervisor {
     priv crashes: u64
 }
 
-pub fn Supervisor.new() -> Supervisor {
-    Supervisor.with_config(DroidConfig.default(), FirewallPolicy.default_deny())
-}
-
 pub fn Supervisor.with_config(config: DroidConfig, policy: FirewallPolicy) -> Supervisor {
     Supervisor {
         config: config.clone()
@@ -98,23 +94,6 @@ pub fn Supervisor.start(mut s: Supervisor) -> ContainerState needs { droid_sys.S
         s.state = .Crashed
         s.crashes += 1
         fail .Bridge("spawn container failed")
-    }
-    s.pid = spawned_pid
-    s.started_at_ns = droid_sys.Sys.mono_ns()
-    s.state = .Running
-    s.state
-}
-
-pub fn Supervisor.start_with_pid(mut s: Supervisor, spawned_pid: i32) -> ContainerState needs { droid_sys.Sys } fails { ContainerError } {
-    if s.state != .Stopped && s.state != .Crashed {
-        fail .InvalidState
-    }
-    s.state = .Starting
-    if spawned_pid <= 0 {
-        s.pid = -1
-        s.state = .Crashed
-        s.crashes += 1
-        fail .InvalidState
     }
     s.pid = spawned_pid
     s.started_at_ns = droid_sys.Sys.mono_ns()
