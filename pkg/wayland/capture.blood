@@ -2,6 +2,7 @@
 namespace droid_wayland
 
 @derive(Copy)
+// bandage-ignore-next-line unused-type -- zero-field namespace carrier for static Capture.is_blank
 pub struct Capture {}
 
 priv fn channel_diff(a: u8, b: u8) -> u8 {
@@ -27,57 +28,6 @@ pub fn Capture.is_blank(frame: view SurfaceFrame) -> bool {
         off += 4
     }
     true
-}
-
-pub fn Capture.diff_pct(a: view SurfaceFrame, b: view SurfaceFrame) -> u32 {
-    if (a.width != b.width || a.height != b.height) {
-        return 100
-    }
-    let total_pixels = a.width.to_u64() * a.height.to_u64()
-    if (total_pixels == 0) {
-        return 0
-    }
-    let expected = total_pixels * 4
-    if (a.pixels.len() < expected || b.pixels.len() < expected) {
-        return 100
-    }
-    let pa = a.pixels.view_of()[0..expected]
-    let pb = b.pixels.view_of()[0..expected]
-    let changed: u64 = 0
-    let start: u64 = 0
-    while (start < expected) {
-        let end = std.num.min(start + 256, expected)
-        // Identical blocks (most of a UI frame) need no per-channel work.
-        if (pa[start..end] != pb[start..end]) {
-            let off = start
-            while (off < end) {
-                if (channel_diff(pa[off], pb[off]) > 2 ||
-                    channel_diff(pa[off + 1], pb[off + 1]) > 2 ||
-                    channel_diff(pa[off + 2], pb[off + 2]) > 2) {
-                    changed += 1
-                }
-                off += 4
-            }
-        }
-        start = end
-    }
-    ((changed * 100) / total_pixels).to_u32()
-}
-
-pub fn Capture.write_png(path: str, frame: view SurfaceFrame) needs { std.sys.Fs } fails { CaptureError } {
-    if (path.is_empty() || frame.width == 0 || frame.height == 0) {
-        fail .EmptyFrame
-    }
-    let expected = frame.width.to_u64() * frame.height.to_u64() * 4
-    if (frame.pixels.len() != expected) {
-        fail .EmptyFrame
-    }
-    let img = image.Image {
-        w: frame.width
-        h: frame.height
-        pixels: frame.pixels.clone()
-    }
-    write_image_png(path, img)?
 }
 
 priv fn write_image_png(path: str, img: view image.Image) needs { std.sys.Fs } fails { CaptureError } {

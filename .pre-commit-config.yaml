@@ -13,3 +13,9 @@ repos:
         entry: ./tools/blood.sh lint .
         language: system
         pass_filenames: false
+      - id: bandage
+        name: bandage
+        entry: bandage --fail-on warn .
+        language: system
+        pass_filenames: false
+        files: '(\.blood|\.🩸)$|(^|/)(bandage\.toml|blood-lint\.json)$'

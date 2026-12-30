@@ -55,69 +55,126 @@ fn TearConn.read_chunk(c: TearConn, mut buf: std.bytes.Bytes) -> u64 needs { std
     n
 }
 
-fn open_tear_conn() -> TearConn needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.os.Libc } {
-    let host_name = std.sys.Env.var("TEAR_HOST") ?? "main"
-    let token = std.sys.Env.var("TEAR_SOCKET_TOKEN")
+fn stdio_conn() -> TearConn {
+    TearConn { in_fd: 0, out_fd: 1, is_stdio: true }
+}
 
+fn connect_loopback(ap: (bool, u16)) -> TearConn needs { std.sys.Net, std.os.Libc } {
+    let sa = if ap.0 {
+        std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: ap.1 }
+    } else {
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: ap.1 }
+    }
+    let sock = std.sys.Net.connect(sa, .None) catch {
+        _ => return stdio_conn()
+    }
+    let fd = std.os.into_raw(sock)
+    TearConn { in_fd: fd, out_fd: fd, is_stdio: false }
+}
+
+fn channel_fds_conn() -> Option<TearConn> needs { std.sys.Env } {
     if std.sys.Env.var("TEAR_CHANNEL_FDS") is .Some(fds_val) {
         if !fds_val.is_empty() {
             if parse_fds_env(fds_val) is .Some(pair) {
-                return TearConn { in_fd: pair.0, out_fd: pair.1, is_stdio: false }
+                return .Some(TearConn { in_fd: pair.0, out_fd: pair.1, is_stdio: false })
             }
         }
     }
+    .None
+}
 
+fn channel_addr_conn() -> Option<TearConn> needs { std.sys.Env, std.sys.Net, std.os.Libc } {
     if std.sys.Env.var("TEAR_CHANNEL_ADDR") is .Some(addr_val) {
         if !addr_val.is_empty() {
             if parse_loopback_addr(addr_val) is .Some(ap) {
-                let sa = if ap.0 {
-                    std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: ap.1 }
-                } else {
-                    std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: ap.1 }
-                }
-                let sock = std.sys.Net.connect(sa, .None) catch {
-                    _ => return TearConn { in_fd: 0, out_fd: 1, is_stdio: true }
-                }
-                let fd = std.os.into_raw(sock)
-                return TearConn { in_fd: fd, out_fd: fd, is_stdio: false }
+                return .Some(connect_loopback(ap))
             }
         }
     }
+    .None
+}
 
+fn connect_tear_socket(sock_val: str) -> TearConn needs { std.sys.Net, std.sys.Unix, std.os.Libc } {
+    if parse_loopback_addr(sock_val) is .Some(ap) {
+        return connect_loopback(ap)
+    }
+    let sock = std.sys.Unix.connect(sock_val) catch {
+        _ => return stdio_conn()
+    }
+    let fd = std.os.into_raw(sock)
+    TearConn { in_fd: fd, out_fd: fd, is_stdio: false }
+}
+
+fn socket_env_conn(host_name: str, token: Option<str>) -> Option<TearConn> needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.os.Libc } {
     if std.sys.Env.var("TEAR_SOCKET") is .Some(sock_val) {
         if !sock_val.is_empty() {
-            let conn = if parse_loopback_addr(sock_val) is .Some(ap) {
-                let sa = if ap.0 {
-                    std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: ap.1 }
-                } else {
-                    std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: ap.1 }
-                }
-                let sock = std.sys.Net.connect(sa, .None) catch {
-                    _ => return TearConn { in_fd: 0, out_fd: 1, is_stdio: true }
-                }
-                let fd = std.os.into_raw(sock)
-                TearConn { in_fd: fd, out_fd: fd, is_stdio: false }
-            } else {
-                let sock = std.sys.Unix.connect(sock_val) catch {
-                    _ => return TearConn { in_fd: 0, out_fd: 1, is_stdio: true }
-                }
-                let fd = std.os.into_raw(sock)
-                TearConn { in_fd: fd, out_fd: fd, is_stdio: false }
+            let conn = connect_tear_socket(sock_val)
+            if conn.is_stdio {
+                return .Some(conn)
             }
             if !conn.send(tear_hello_line(host_name, token)) {
-                return TearConn { in_fd: 0, out_fd: 1, is_stdio: true }
+                return .Some(stdio_conn())
             }
-            return conn
+            return .Some(conn)
         }
     }
+    .None
+}
 
-    TearConn { in_fd: 0, out_fd: 1, is_stdio: true }
+fn open_tear_conn() -> TearConn needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.os.Libc } {
+    let host_name = std.sys.Env.var("TEAR_HOST") ?? "main"
+    let token = std.sys.Env.var("TEAR_SOCKET_TOKEN")
+    if channel_fds_conn() is .Some(conn) { return conn }
+    if channel_addr_conn() is .Some(conn) { return conn }
+    if socket_env_conn(host_name, token) is .Some(conn) { return conn }
+    stdio_conn()
 }
 
 /// Stops the old container so the persistent fake kernel holds nothing from the last test.
 fn reset_model(mut model: DroidModel, bug: str) needs { droid_sys.Sys } {
     model.apply_action("stop")
     model = DroidModel.initial(bug)
+}
+
+fn send_health(conn: TearConn, model: view DroidModel, id: u64, now_ns: u64) -> bool needs { std.sys.Stdio, std.os.Libc, droid_sys.Sys } {
+    if model.check_invariants() is .Some(err) {
+        conn.send(reply_error(id, now_ns, "invariant", err))
+    } else {
+        conn.send(reply_ok(id, now_ns))
+    }
+}
+
+fn handle_tear_line(conn: TearConn, mut model: DroidModel, line: str, initial_bug: str) -> bool needs { std.sys.Stdio, std.os.Libc, droid_sys.Sys } {
+    let id = json_get_u64(line, "id") ?? 0
+    let op = json_get_str(line, "op") ?? ""
+    let now_ns = json_get_u64(line, "nowNs") ?? 0
+
+    if op == "describe" {
+        return conn.send(reply_describe(id))
+    }
+    if op == "open" {
+        let bug = json_get_str(line, "bug") ?? initial_bug
+        reset_model(mut model, bug)
+        return send_health(conn, model, id, now_ns)
+    }
+    if op == "choices" {
+        return conn.send(reply_result(id, now_ns, tear_choices_json()))
+    }
+    if op == "act" {
+        let action = json_get_str(line, "action") ?? ""
+        model.apply_action(action)
+        return conn.send(reply_ok(id, now_ns))
+    }
+    if op == "check" {
+        return send_health(conn, model, id, now_ns)
+    }
+    if op == "settle" || op == "turn" || op == "reply" || op == "close" {
+        if op == "close" {
+            reset_model(mut model, initial_bug)
+        }
+        return conn.send(reply_ok(id, now_ns))
+    }
+    conn.send(reply_error(id, now_ns, "protocol", "unknown op: $op"))
 }
 
 fn run_tear_loop(conn: TearConn, initial_bug: str) needs { std.sys.Stdio, std.os.Libc, droid_sys.Sys } {
@@ -146,41 +203,7 @@ fn run_tear_loop(conn: TearConn, initial_bug: str) needs { std.sys.Stdio, std.os
             if line.is_empty() {
                 continue
             }
-            let id = json_get_u64(line, "id") ?? 0
-            let op = json_get_str(line, "op") ?? ""
-            let now_ns = json_get_u64(line, "nowNs") ?? 0
-
-            let ok = if op == "describe" {
-                conn.send(reply_describe(id))
-            } else if op == "open" {
-                let bug = json_get_str(line, "bug") ?? initial_bug
-                reset_model(mut model, bug)
-                if model.check_invariants() is .Some(err) {
-                    conn.send(reply_error(id, now_ns, "invariant", err))
-                } else {
-                    conn.send(reply_ok(id, now_ns))
-                }
-            } else if op == "choices" {
-                conn.send(reply_result(id, now_ns, tear_choices_json()))
-            } else if op == "act" {
-                let action = json_get_str(line, "action") ?? ""
-                model.apply_action(action)
-                conn.send(reply_ok(id, now_ns))
-            } else if op == "check" {
-                if model.check_invariants() is .Some(err) {
-                    conn.send(reply_error(id, now_ns, "invariant", err))
-                } else {
-                    conn.send(reply_ok(id, now_ns))
-                }
-            } else if op == "settle" || op == "turn" || op == "reply" || op == "close" {
-                if op == "close" {
-                    reset_model(mut model, initial_bug)
-                }
-                conn.send(reply_ok(id, now_ns))
-            } else {
-                conn.send(reply_error(id, now_ns, "protocol", "unknown op: $op"))
-            }
-            if !ok {
+            if !handle_tear_line(conn, mut model, line, initial_bug) {
                 return
             }
         }

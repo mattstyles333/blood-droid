@@ -2,14 +2,9 @@
 namespace droid_runtime
 
 pub struct DroidConfig {
-    pub base_dir: str
     pub rootfs: str
-    pub hostname: str
     pub binder_dir: str
     pub runtime_dir: str
-    pub wayland_sock: str
-    pub bridge_sock: str
-    pub ctrl_sock: str
     pub cgroup_path: str
     pub cgroup_dir: str
     pub memory_high_mb: u64
@@ -19,14 +14,9 @@ pub struct DroidConfig {
 
 pub fn DroidConfig.default_for(base_dir: str) -> DroidConfig {
     DroidConfig {
-        base_dir: base_dir.clone()
         rootfs: "$base_dir/rootfs"
-        hostname: "blood-droid"
         binder_dir: "/dev/binderfs"
         runtime_dir: base_dir.clone()
-        wayland_sock: "$base_dir/wayland-0"
-        bridge_sock: "$base_dir/bridge.sock"
-        ctrl_sock: "$base_dir/ctrl.sock"
         cgroup_path: "/sys/fs/cgroup/blood-droid"
         cgroup_dir: "/sys/fs/cgroup/blood-droid"
         memory_high_mb: 768

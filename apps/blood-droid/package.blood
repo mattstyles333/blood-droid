@@ -7,6 +7,5 @@ Package {
         Dep { name: "droid_wayland" },
         Dep { name: "droid_runtime" },
         Dep { name: "droid_driver" },
-        Dep { name: "image", source: .Blood },
     ]
 }

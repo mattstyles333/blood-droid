@@ -33,10 +33,6 @@ pub struct DroidModel {
     pub last_missed_crash: bool
 }
 
-pub fn DroidModel.new() -> DroidModel {
-    DroidModel.initial("")
-}
-
 pub fn DroidModel.initial(bug_name: str) -> DroidModel {
     let policy = droid_runtime.FirewallPolicy.unrestricted()
     let sup = droid_runtime.Supervisor.with_config(
@@ -270,6 +266,24 @@ fn commit(mut m: DroidModel, frame: view droid_wayland.SurfaceFrame, truly_blank
     }
 }
 
+fn record_lifecycle_transition(mut m: DroidModel, before: droid_runtime.ContainerState, after: droid_runtime.ContainerState) {
+    if before == .Frozen && (after == .Stopped || after == .Crashed) {
+        m.abandoned_freezes += 1
+    }
+    if before != .Crashed && after == .Crashed {
+        m.expected_crashes += 1
+        if before == .Frozen {
+            m.saw_frozen_crash = true
+        }
+    }
+    if after == .Stopped || after == .Crashed {
+        disconnect_bridge(mut m)
+        m.active_surface = false
+        m.active_focus = ""
+        m.active_frame_blank = false
+    }
+}
+
 fn run_lifecycle(mut m: DroidModel, action: str) needs { droid_sys.Sys } {
     let before = m.sup.state
     let was_killed = m.pid_killed
@@ -302,103 +316,142 @@ fn run_lifecycle(mut m: DroidModel, action: str) needs { droid_sys.Sys } {
         let after = m.sup.poll_health()
         m.last_missed_crash = was_killed && (before == .Running || before == .Frozen) && after != .Crashed
     }
-
-    let after = m.sup.state
-    if before == .Frozen && (after == .Stopped || after == .Crashed) {
-        m.abandoned_freezes += 1
-    }
-    if before != .Crashed && after == .Crashed {
-        m.expected_crashes += 1
-        if before == .Frozen {
-            m.saw_frozen_crash = true
-        }
-    }
-    if after == .Stopped || after == .Crashed {
-        disconnect_bridge(mut m)
-        m.active_surface = false
-        m.active_focus = ""
-        m.active_frame_blank = false
-    }
+    record_lifecycle_transition(mut m, before, m.sup.state)
 }
 
-pub fn DroidModel.apply_action(mut m: DroidModel, action: str) needs { droid_sys.Sys } {
-    m.steps += 1
+fn reset_action_flags(mut m: DroidModel) {
     m.last_input_delivered = false
     m.last_clipboard_crossed = false
     m.last_denied_perm_succeeded = false
     m.last_denied_clipboard_read = false
     m.last_missed_crash = false
+}
 
-    if action == "start" || action == "freeze" || action == "thaw" || action == "stop" || action == "crash_oom" || action == "poll_health" {
-        run_lifecycle(mut m, action)
-    } else if action == "bridge_disconnect" {
+fn is_lifecycle_action(action: str) -> bool {
+    action == "start" || action == "freeze" || action == "thaw" || action == "stop" || action == "crash_oom" || action == "poll_health"
+}
+
+fn apply_bridge_action(mut m: DroidModel, action: str) -> bool {
+    if action == "bridge_disconnect" {
         disconnect_bridge(mut m)
-    } else if action == "bridge_reconnect" {
+        return true
+    }
+    if action == "bridge_reconnect" {
         reconnect_bridge(mut m)
-    } else if action == "policy_sync" {
+        return true
+    }
+    if action == "policy_sync" {
         sync_policy(mut m)
-    } else if action == "install_folio" {
+        return true
+    }
+    false
+}
+
+fn apply_app_action(mut m: DroidModel, action: str) -> bool {
+    if action == "install_folio" {
         install_app_idempotent(mut m, "com.folio.launcher", "Folio", ".MainActivity")
-    } else if action == "install_whatsapp" {
+        return true
+    }
+    if action == "install_whatsapp" {
         install_app_idempotent(mut m, "com.whatsapp", "WhatsApp", ".HomeActivity")
-    } else if action == "launch_folio" {
+        return true
+    }
+    if action == "launch_folio" {
         launch_app(mut m, "com.folio.launcher")
-    } else if action == "launch_whatsapp" {
+        return true
+    }
+    if action == "launch_whatsapp" {
         launch_app(mut m, "com.whatsapp")
-    } else if action == "force_stop_folio" {
+        return true
+    }
+    if action == "force_stop_folio" {
         if can_reach_guest(m) && m.active_focus == "com.folio.launcher" {
             m.last_input_delivered = true
             m.active_focus = ""
             m.active_surface = false
         }
-    } else if action == "tap_input" {
+        return true
+    }
+    false
+}
+
+fn apply_input_action(mut m: DroidModel, action: str) -> bool {
+    if action == "tap_input" {
         if m.sup.state == .Frozen && m.bug_name == "freeze_input_leak" {
             m.last_input_delivered = true
         } else {
             deliver_input(mut m)
         }
-    } else if action == "swipe_input" || action == "type_input" {
+        return true
+    }
+    if action == "swipe_input" || action == "type_input" {
         deliver_input(mut m)
-    } else if action == "perm_camera" {
-        request_perm(mut m, .Camera)
-    } else if action == "perm_mic" {
-        request_perm(mut m, .Mic)
-    } else if action == "perm_gps" {
-        request_perm(mut m, .Gps)
-    } else if action == "perm_clipboard" {
-        request_perm(mut m, .Clipboard)
-    } else if action == "perm_contacts" {
-        request_perm(mut m, .Contacts)
-    } else if action == "perm_notifications" {
-        request_perm(mut m, .Notifications)
-    } else if action == "toggle_camera" {
-        toggle_perm(mut m, .Camera)
-    } else if action == "toggle_mic" {
-        toggle_perm(mut m, .Mic)
-    } else if action == "toggle_gps" {
-        toggle_perm(mut m, .Gps)
-    } else if action == "toggle_clipboard_fw" {
-        toggle_perm(mut m, .Clipboard)
-    } else if action == "toggle_contacts" {
-        toggle_perm(mut m, .Contacts)
-    } else if action == "toggle_notifications" {
-        toggle_perm(mut m, .Notifications)
-    } else if action == "set_strict" {
+        return true
+    }
+    false
+}
+
+fn request_perm_action(action: str) -> Option<droid_runtime.Permission> {
+    if action == "perm_camera" { return .Some(.Camera) }
+    if action == "perm_mic" { return .Some(.Mic) }
+    if action == "perm_gps" { return .Some(.Gps) }
+    if action == "perm_clipboard" { return .Some(.Clipboard) }
+    if action == "perm_contacts" { return .Some(.Contacts) }
+    if action == "perm_notifications" { return .Some(.Notifications) }
+    .None
+}
+
+fn toggle_perm_action(action: str) -> Option<droid_runtime.Permission> {
+    if action == "toggle_camera" { return .Some(.Camera) }
+    if action == "toggle_mic" { return .Some(.Mic) }
+    if action == "toggle_gps" { return .Some(.Gps) }
+    if action == "toggle_clipboard_fw" { return .Some(.Clipboard) }
+    if action == "toggle_contacts" { return .Some(.Contacts) }
+    if action == "toggle_notifications" { return .Some(.Notifications) }
+    .None
+}
+
+fn apply_perm_action(mut m: DroidModel, action: str) -> bool {
+    if request_perm_action(action) is .Some(perm) {
+        request_perm(mut m, perm)
+        return true
+    }
+    if toggle_perm_action(action) is .Some(perm) {
+        toggle_perm(mut m, perm)
+        return true
+    }
+    false
+}
+
+fn apply_policy_action(mut m: DroidModel, action: str) -> bool {
+    if action == "set_strict" {
         apply_policy(mut m, droid_runtime.FirewallPolicy.default_deny())
-    } else if action == "set_unrestricted" {
+        return true
+    }
+    if action == "set_unrestricted" {
         apply_policy(mut m, droid_runtime.FirewallPolicy.unrestricted())
-    } else if action == "clipboard_set" {
+        return true
+    }
+    false
+}
+
+fn apply_clipboard_action(mut m: DroidModel, action: str) -> bool {
+    if action == "clipboard_set" {
         if m.sup.policy.clipboard && !is_input_blocked(m.sup.state) {
             m.host_clipboard = "from-host"
             if m.bridge_connected && m.guest_policy.clipboard {
                 m.guest_clipboard = "from-host"
             }
         }
-    } else if action == "clipboard_get" {
+        return true
+    }
+    if action == "clipboard_get" {
         if m.sup.policy.clipboard {
             m.last_denied_clipboard_read = !m.intent.clipboard && !m.host_clipboard.is_empty()
         }
-    } else if action == "clipboard_exfil" {
+        return true
+    }
+    if action == "clipboard_exfil" {
         if can_reach_guest(m) {
             // The real host receive path: decode, then firewall filter.
             let server = droid_runtime.BridgeServer.new("/tmp/blood-droid-tear/bridge.sock")
@@ -409,13 +462,39 @@ pub fn DroidModel.apply_action(mut m: DroidModel, action: str) needs { droid_sys
                 m.host_clipboard = "secret"
             }
         }
-    } else if action == "commit_frame" {
+        return true
+    }
+    false
+}
+
+fn apply_frame_action(mut m: DroidModel, action: str) -> bool {
+    if action == "commit_frame" {
         let f = healthy_frame()
         commit(mut m, f, false)
-    } else if action == "commit_blank_frame" {
+        return true
+    }
+    if action == "commit_blank_frame" {
         let f = blank_frame()
         commit(mut m, f, true)
+        return true
     }
+    false
+}
+
+pub fn DroidModel.apply_action(mut m: DroidModel, action: str) needs { droid_sys.Sys } {
+    m.steps += 1
+    reset_action_flags(mut m)
+    if is_lifecycle_action(action) {
+        run_lifecycle(mut m, action)
+        return
+    }
+    if apply_bridge_action(mut m, action) { return }
+    if apply_app_action(mut m, action) { return }
+    if apply_input_action(mut m, action) { return }
+    if apply_perm_action(mut m, action) { return }
+    if apply_policy_action(mut m, action) { return }
+    if apply_clipboard_action(mut m, action) { return }
+    if apply_frame_action(mut m, action) { return }
 }
 
 /// Checks the real supervisor's fields against the fake kernel state.

@@ -108,14 +108,7 @@ pub fn encode_request(req: CtrlRequest) -> str {
         },
         .Swipe { x1, y1, x2, y2, steps } => {
             push_json_str(mut out, "swipe")
-            out.push_str(",\"x1\":")
-            out.push_i64(x1.to_i64())
-            out.push_str(",\"y1\":")
-            out.push_i64(y1.to_i64())
-            out.push_str(",\"x2\":")
-            out.push_i64(x2.to_i64())
-            out.push_str(",\"y2\":")
-            out.push_i64(y2.to_i64())
+            droid_runtime.json_push_rect(mut out, x1.to_i64(), y1.to_i64(), x2.to_i64(), y2.to_i64())
             out.push_str(",\"steps\":")
             out.push_u64(steps.to_u64())
         },
@@ -197,12 +190,162 @@ pub fn encode_request(req: CtrlRequest) -> str {
     out.to_str() catch { std.Malformed { .. } => "{\"cmd\":\"status\"}\n" }
 }
 
-priv fn opt_str(cur: std.json.Cursor, key: str) -> Option<str> {
+priv fn req_str(cur: std.json.Cursor, key: str, field: str) -> str fails { CtrlError } {
     try {
-        .Some(cur.field(key)?.as_str()?)
+        cur.field(key)?.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail .Decode(field.clone())
+    }
+}
+
+priv fn req_i64(cur: std.json.Cursor, key: str, field: str) -> i64 fails { CtrlError } {
+    try {
+        cur.field(key)?.as_i64()?
+    } catch {
+        std.json.Bad { .. } => fail .Decode(field.clone())
+    }
+}
+
+priv fn req_u64(cur: std.json.Cursor, key: str, field: str) -> u64 fails { CtrlError } {
+    try {
+        cur.field(key)?.as_u64()?
+    } catch {
+        std.json.Bad { .. } => fail .Decode(field.clone())
+    }
+}
+
+priv fn req_u64_default(cur: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    try {
+        cur.field(key)?.as_u64()?
+    } catch {
+        std.json.Bad { .. } => fallback
+    }
+}
+
+priv fn req_bool(cur: std.json.Cursor, key: str, field: str) -> bool fails { CtrlError } {
+    try {
+        cur.field(key)?.as_bool()?
+    } catch {
+        std.json.Bad { .. } => fail .Decode(field.clone())
+    }
+}
+
+priv fn req_bool_opt(cur: std.json.Cursor, key: str) -> Option<bool> {
+    try {
+        .Some(cur.field(key)?.as_bool()?)
     } catch {
         std.json.Bad { .. } => .None
     }
+}
+
+priv fn decode_cmd(cur: std.json.Cursor) -> str fails { CtrlError } {
+    try {
+        cur.field("cmd")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => try {
+            cur.field("op")?.as_str()?
+        } catch {
+            std.json.Bad { .. } => fail .Decode("missing cmd"),
+        },
+    }
+}
+
+priv fn decode_ctrl_simple(cmd: str) -> Option<CtrlRequest> {
+    if (cmd == "status") { return .Some(.Status) }
+    if (cmd == "freeze") { return .Some(.Freeze) }
+    if (cmd == "thaw") { return .Some(.Thaw) }
+    if (cmd == "down") { return .Some(.Down) }
+    if (cmd == "firewall-get") { return .Some(.FirewallGet) }
+    if (cmd == "status_json") { return .Some(.StatusJson) }
+    if (cmd == "ui_dump") { return .Some(.UiDump) }
+    if (cmd == "notices") { return .Some(.Notices) }
+    if (cmd == "clipboard-get") { return .Some(.ClipboardGet) }
+    .None
+}
+
+priv fn decode_ctrl_lifecycle(cur: std.json.Cursor, cmd: str) -> Option<CtrlRequest> fails { CtrlError } {
+    if (cmd == "apps") {
+        let refresh = req_bool_opt(cur, "refresh") ?? false
+        return .Some(.Apps { refresh: refresh })
+    }
+    if (cmd == "install") {
+        let path = req_str(cur, "path", "install.path")?
+        let replace = req_bool_opt(cur, "replace") ?? false
+        return .Some(.Install { path: path, replace: replace })
+    }
+    if (cmd == "launch") {
+        let package_id = req_str(cur, "package_id", "launch.package_id")?
+        let activity = req_str(cur, "activity", "launch.activity")?
+        let uri = req_str(cur, "uri", "launch.uri")?
+        return .Some(.Launch { package_id: package_id, activity: activity, uri: uri })
+    }
+    if (cmd == "force-stop") {
+        let package_id = req_str(cur, "package_id", "force-stop.package_id")?
+        return .Some(.ForceStop { package_id: package_id })
+    }
+    if (cmd == "uninstall") {
+        let package_id = req_str(cur, "package_id", "uninstall.package_id")?
+        return .Some(.Uninstall { package_id: package_id })
+    }
+    if (cmd == "clear_data") {
+        let package_id = req_str(cur, "package_id", "clear_data.package_id")?
+        return .Some(.ClearData { package_id: package_id })
+    }
+    .None
+}
+
+priv fn decode_ctrl_guest(cur: std.json.Cursor, cmd: str) -> Option<CtrlRequest> fails { CtrlError } {
+    if (cmd == "shell") {
+        let command = req_str(cur, "command", "shell.command")?
+        let timeout_ms = req_u64_default(cur, "timeout_ms", 0)
+        return .Some(.Shell { command: command, timeout_ms: shell_timeout(timeout_ms) })
+    }
+    if (cmd == "firewall-set") {
+        let perm_str = req_str(cur, "perm", "firewall-set.perm")?
+        let allow = req_bool(cur, "allow", "firewall-set.allow")?
+        let perm = parse_perm(perm_str)?
+        return .Some(.FirewallSet { perm: perm, allow: allow })
+    }
+    if (cmd == "logcat") {
+        let lines = req_u64_default(cur, "lines", 200)
+        let tag = droid_runtime.json_opt_str(cur, "tag") ?? ""
+        let pid = req_u64_default(cur, "pid", 0)
+        return .Some(.Logcat { lines: saturate_u32(lines), tag: tag, pid: saturate_u32(pid) })
+    }
+    .None
+}
+
+priv fn decode_ctrl_input(cur: std.json.Cursor, cmd: str) -> Option<CtrlRequest> fails { CtrlError } {
+    if (cmd == "tap") {
+        let x = req_i64(cur, "x", "tap.x")?
+        let y = req_i64(cur, "y", "tap.y")?
+        return .Some(.Tap { x: coord(x), y: coord(y) })
+    }
+    if (cmd == "swipe") {
+        let x1 = req_i64(cur, "x1", "swipe.x1")?
+        let y1 = req_i64(cur, "y1", "swipe.y1")?
+        let x2 = req_i64(cur, "x2", "swipe.x2")?
+        let y2 = req_i64(cur, "y2", "swipe.y2")?
+        let steps = req_u64_default(cur, "steps", 10)
+        return .Some(.Swipe { x1: coord(x1), y1: coord(y1), x2: coord(x2), y2: coord(y2), steps: clamp_swipe_steps(steps) })
+    }
+    if (cmd == "type") {
+        let text = req_str(cur, "text", "type.text")?
+        return .Some(.TypeText { text: text })
+    }
+    if (cmd == "key") {
+        let keycode = req_u64(cur, "keycode", "key.keycode")?
+        return .Some(.Key { keycode: saturate_u32(keycode) })
+    }
+    if (cmd == "screenshot") {
+        let path = req_str(cur, "path", "screenshot.path")?
+        return .Some(.Screenshot { path: path })
+    }
+    if (cmd == "clipboard-set") {
+        let text = req_str(cur, "text", "clipboard-set.text")?
+        return .Some(.ClipboardSet { text: text })
+    }
+    .None
 }
 
 /// Decode a single JSON line into a `CtrlRequest`.
@@ -212,92 +355,21 @@ pub fn decode_request(line: str) -> CtrlRequest fails { CtrlError } {
     }
     let raw = std.bytes.of_str(line)
     let cur = std.json.Cursor.new(raw)
-    let cmd = try {
-        cur.field("cmd")?.as_str()?
-    } catch {
-        std.json.Bad { .. } => try { cur.field("op")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("missing cmd") },
+    let cmd = decode_cmd(cur)?
+    if decode_ctrl_simple(cmd) is .Some(req) {
+        return req
     }
-    if (cmd == "status") { return .Status }
-    if (cmd == "freeze") { return .Freeze }
-    if (cmd == "thaw") { return .Thaw }
-    if (cmd == "down") { return .Down }
-    if (cmd == "firewall-get") { return .FirewallGet }
-    if (cmd == "apps") {
-        let refresh = try { cur.field("refresh")?.as_bool()? } catch { std.json.Bad { .. } => false }
-        return .Apps { refresh: refresh }
+    let lifecycle = decode_ctrl_lifecycle(cur, cmd)?
+    if lifecycle is .Some(req) {
+        return req
     }
-    if (cmd == "status_json") { return .StatusJson }
-    if (cmd == "ui_dump") { return .UiDump }
-    if (cmd == "uninstall") {
-        let package_id = try { cur.field("package_id")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("uninstall.package_id") }
-        return .Uninstall { package_id: package_id }
+    let guest = decode_ctrl_guest(cur, cmd)?
+    if guest is .Some(req) {
+        return req
     }
-    if (cmd == "clear_data") {
-        let package_id = try { cur.field("package_id")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("clear_data.package_id") }
-        return .ClearData { package_id: package_id }
-    }
-    if (cmd == "shell") {
-        let command = try { cur.field("command")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("shell.command") }
-        let timeout_ms = try { cur.field("timeout_ms")?.as_u64()? } catch { std.json.Bad { .. } => 0 }
-        return .Shell { command: command, timeout_ms: shell_timeout(timeout_ms) }
-    }
-    if (cmd == "notices") { return .Notices }
-    if (cmd == "clipboard-get") { return .ClipboardGet }
-    if (cmd == "clipboard-set") {
-        let text = try { cur.field("text")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("clipboard-set.text") }
-        return .ClipboardSet { text: text }
-    }
-    if (cmd == "install") {
-        let path = try { cur.field("path")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("install.path") }
-        let replace = try { cur.field("replace")?.as_bool()? } catch { std.json.Bad { .. } => false }
-        return .Install { path: path, replace: replace }
-    }
-    if (cmd == "launch") {
-        let package_id = try { cur.field("package_id")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("launch.package_id") }
-        let activity = try { cur.field("activity")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("launch.activity") }
-        let uri = try { cur.field("uri")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("launch.uri") }
-        return .Launch { package_id: package_id, activity: activity, uri: uri }
-    }
-    if (cmd == "force-stop") {
-        let package_id = try { cur.field("package_id")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("force-stop.package_id") }
-        return .ForceStop { package_id: package_id }
-    }
-    if (cmd == "tap") {
-        let x = try { cur.field("x")?.as_i64()? } catch { std.json.Bad { .. } => fail .Decode("tap.x") }
-        let y = try { cur.field("y")?.as_i64()? } catch { std.json.Bad { .. } => fail .Decode("tap.y") }
-        return .Tap { x: coord(x), y: coord(y) }
-    }
-    if (cmd == "swipe") {
-        let x1 = try { cur.field("x1")?.as_i64()? } catch { std.json.Bad { .. } => fail .Decode("swipe.x1") }
-        let y1 = try { cur.field("y1")?.as_i64()? } catch { std.json.Bad { .. } => fail .Decode("swipe.y1") }
-        let x2 = try { cur.field("x2")?.as_i64()? } catch { std.json.Bad { .. } => fail .Decode("swipe.x2") }
-        let y2 = try { cur.field("y2")?.as_i64()? } catch { std.json.Bad { .. } => fail .Decode("swipe.y2") }
-        let steps = try { cur.field("steps")?.as_u64()? } catch { std.json.Bad { .. } => 10 }
-        return .Swipe { x1: coord(x1), y1: coord(y1), x2: coord(x2), y2: coord(y2), steps: clamp_swipe_steps(steps) }
-    }
-    if (cmd == "type") {
-        let text = try { cur.field("text")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("type.text") }
-        return .TypeText { text: text }
-    }
-    if (cmd == "key") {
-        let keycode = try { cur.field("keycode")?.as_u64()? } catch { std.json.Bad { .. } => fail .Decode("key.keycode") }
-        return .Key { keycode: saturate_u32(keycode) }
-    }
-    if (cmd == "screenshot") {
-        let path = try { cur.field("path")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("screenshot.path") }
-        return .Screenshot { path: path }
-    }
-    if (cmd == "firewall-set") {
-        let perm_str = try { cur.field("perm")?.as_str()? } catch { std.json.Bad { .. } => fail .Decode("firewall-set.perm") }
-        let allow = try { cur.field("allow")?.as_bool()? } catch { std.json.Bad { .. } => fail .Decode("firewall-set.allow") }
-        let perm = parse_perm(perm_str)?
-        return .FirewallSet { perm: perm, allow: allow }
-    }
-    if (cmd == "logcat") {
-        let lines = try { cur.field("lines")?.as_u64()? } catch { std.json.Bad { .. } => 200 }
-        let tag = opt_str(cur, "tag") ?? ""
-        let pid = try { cur.field("pid")?.as_u64()? } catch { std.json.Bad { .. } => 0 }
-        return .Logcat { lines: saturate_u32(lines), tag: tag, pid: saturate_u32(pid) }
+    let input = decode_ctrl_input(cur, cmd)?
+    if input is .Some(req) {
+        return req
     }
     fail .Decode("unknown cmd")
 }
@@ -564,9 +636,9 @@ pub fn ControlServer.close(move s: ControlServer) needs { droid_sys.Sys } {
 }
 
 /// CLI-side Unix domain control socket client.
-pub struct ControlClient {
-    pub sock_path: str
-}
+// bandage-ignore-next-line unused-type -- zero-field namespace carrier for static methods
+@derive(Copy)
+pub struct ControlClient {}
 
 /// Send one request to `sock_path` and decode the response.
 pub fn ControlClient.call(sock_path: str, req: CtrlRequest) -> CtrlResponse needs { droid_sys.Sys } fails { CtrlError } {

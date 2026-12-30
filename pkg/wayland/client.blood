@@ -159,10 +159,6 @@ pub fn WaylandClient.new(
     c
 }
 
-pub fn WaylandClient.drain_tx(mut c: WaylandClient) -> Vec<u8> {
-    std.mem.take(mut c.tx_buf)
-}
-
 pub fn WaylandClient.poll_bytes(mut c: WaylandClient, data: [u8]) -> Vec<InputEvent> fails { WireError } {
     if (!c.connected) {
         fail .Protocol("client disconnected")
@@ -265,17 +261,6 @@ pub fn WaylandClient.close(move s: WaylandClient) needs { droid_sys.Sys } {
     }
 }
 
-priv fn client_try_close_fd(fd: i32) needs { droid_sys.Sys } {
-    if (fd >= 0) {
-        let _closed = try {
-            droid_sys.Sys.close_fd(fd)?
-            true
-        } catch {
-            _ => false
-        }
-    }
-}
-
 priv fn client_send_all(fd: i32, msg: [u8], fds: [i32]) needs { droid_sys.Sys } fails { WireError } {
     if (fd < 0) {
         fail .Protocol("client socket closed")
@@ -349,7 +334,7 @@ pub fn WaylandClient.connect(
         err => { .Err(err) }
     }
     if (flush_res is .Err(err)) {
-        client_try_close_fd(fd)
+        try_close_fd(fd)
         fail err
     }
     c
@@ -380,7 +365,7 @@ pub fn WaylandClient.commit_rgba(
         err => { .Err(err) }
     }
     if (write_res is .Err(err)) {
-        client_try_close_fd(shm.fd)
+        try_close_fd(shm.fd)
         fail err
     }
 
@@ -398,7 +383,7 @@ pub fn WaylandClient.commit_rgba(
     } catch {
         err => { .Err(err) }
     }
-    client_try_close_fd(shm.fd)
+    try_close_fd(shm.fd)
     if (send_res is .Err(err)) {
         fail err
     }
@@ -466,7 +451,7 @@ pub fn WaylandClient.poll_events(
         }
         if (msg_opt is .Some(msg)) {
             for i in 0..msg.fds.len() {
-                client_try_close_fd(msg.fds[i])
+                try_close_fd(msg.fds[i])
             }
             let parsed = WaylandClient.poll_bytes(mut s, msg.bytes.view_of())?
             for i in 0..parsed.len() {

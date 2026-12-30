@@ -345,12 +345,16 @@ priv fn send_keyboard_keymap_and_repeat(mut c: ServerClient, kid: u32) {
         true
     } catch { _ => false }
 
+    send_keyboard_repeat_info(mut c, kid)
+}
+
+priv fn send_keyboard_repeat_info(mut c: ServerClient, kid: u32) {
     // wl_keyboard.repeat_info (opcode 5): rate=25, delay=400
     let rbody = std.bytes.Bytes.with_capacity(8)
     encode_i32(mut rbody, 25)
     encode_i32(mut rbody, 400)
     let rv = std.bytes.Bytes.into_vec(move rbody)
-    let _ok2 = try {
+    let _ok = try {
         let pkt = finish_message(kid, WL_KEYBOARD_EVT_REPEAT_INFO, rv.view_of())?
         emit_raw(mut c, pkt.view_of())
         true
@@ -641,10 +645,6 @@ priv fn new_server_client_fd(id: u32, fd: i32) -> ServerClient {
     }
 }
 
-priv fn new_server_client(id: u32) -> ServerClient {
-    new_server_client_fd(id, -1)
-}
-
 // Wire-ID lookup: destroyed pools are invisible, their ID may be reused.
 priv fn find_pool_idx(pools: [ShmPoolState], pool_id: u32) -> Option<u64> {
     for i in 0..pools.len() {
@@ -766,6 +766,768 @@ priv fn remove_surface_state(mut surfaces: Vec<ServerSurfaceState>, surf_id: u32
     surfaces = kept
 }
 
+priv fn dispatch_display(
+    mut c: ServerClient,
+    mut next_serial: u32,
+    hdr: WireHeader,
+    payload: [u8]
+) {
+    let pos: u64 = 0
+    let limit = payload.len()
+    if (hdr.opcode == WL_DISPLAY_REQ_SYNC) {
+        let cb_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        send_callback_done(mut c, cb_id, next_serial)
+        next_serial += 1
+        send_delete_id(mut c, cb_id)
+    } else if (hdr.opcode == WL_DISPLAY_REQ_GET_REGISTRY) {
+        let reg_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        c.objects.insert(reg_id, ObjectKind.Registry)
+        send_registry_global(mut c, reg_id, GLOBAL_WL_COMPOSITOR, IFACE_WL_COMPOSITOR, VER_WL_COMPOSITOR)
+        send_registry_global(mut c, reg_id, GLOBAL_WL_SHM, IFACE_WL_SHM, VER_WL_SHM)
+        send_registry_global(mut c, reg_id, GLOBAL_XDG_WM_BASE, IFACE_XDG_WM_BASE, VER_XDG_WM_BASE)
+        send_registry_global(mut c, reg_id, GLOBAL_WL_SEAT, IFACE_WL_SEAT, VER_WL_SEAT)
+        send_registry_global(mut c, reg_id, GLOBAL_LINUX_DMABUF, IFACE_LINUX_DMABUF, VER_LINUX_DMABUF)
+        send_registry_global(mut c, reg_id, GLOBAL_WL_OUTPUT, IFACE_WL_OUTPUT, VER_WL_OUTPUT)
+        send_registry_global(mut c, reg_id, GLOBAL_WL_SUBCOMPOSITOR, IFACE_WL_SUBCOMPOSITOR, VER_WL_SUBCOMPOSITOR)
+        send_registry_global(mut c, reg_id, GLOBAL_WL_DATA_DEVICE_MANAGER, IFACE_WL_DATA_DEVICE_MANAGER, VER_WL_DATA_DEVICE_MANAGER)
+        send_registry_global(mut c, reg_id, GLOBAL_WP_VIEWPORTER, IFACE_WP_VIEWPORTER, VER_WP_VIEWPORTER)
+    }
+}
+
+priv fn dispatch_registry(
+    mut c: ServerClient,
+    mut next_serial: u32,
+    out_w: u32,
+    out_h: u32,
+    hdr: WireHeader,
+    payload: [u8]
+) {
+    let pos: u64 = 0
+    let limit = payload.len()
+    if (hdr.opcode == WL_REGISTRY_REQ_BIND) {
+        let name = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        let iface = decode_string(payload, mut pos, limit) catch { _ => { return } }
+        let _ver = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        let new_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        if (name == GLOBAL_WL_COMPOSITOR || iface == IFACE_WL_COMPOSITOR) {
+            c.objects.insert(new_id, ObjectKind.Compositor)
+        } else if (name == GLOBAL_WL_SHM || iface == IFACE_WL_SHM) {
+            c.objects.insert(new_id, ObjectKind.Shm)
+            send_shm_format(mut c, new_id, WL_SHM_FORMAT_ARGB8888)
+            send_shm_format(mut c, new_id, WL_SHM_FORMAT_XRGB8888)
+            send_shm_format(mut c, new_id, WL_SHM_FORMAT_ABGR8888)
+            send_shm_format(mut c, new_id, WL_SHM_FORMAT_XBGR8888)
+        } else if (name == GLOBAL_XDG_WM_BASE || iface == IFACE_XDG_WM_BASE) {
+            c.objects.insert(new_id, ObjectKind.XdgWmBase)
+            c.wm_base_id = new_id
+            send_ping(mut c, next_serial)
+            next_serial += 1
+        } else if (name == GLOBAL_WL_SEAT || iface == IFACE_WL_SEAT) {
+            c.objects.insert(new_id, ObjectKind.Seat)
+            send_seat_info(mut c, new_id)
+        } else if (name == GLOBAL_LINUX_DMABUF || iface == IFACE_LINUX_DMABUF) {
+            c.objects.insert(new_id, ObjectKind.Dmabuf)
+            send_dmabuf_formats(mut c, new_id)
+        } else if (name == GLOBAL_WL_OUTPUT || iface == IFACE_WL_OUTPUT) {
+            c.objects.insert(new_id, ObjectKind.Output)
+            send_output_info(mut c, new_id, out_w, out_h, DEFAULT_OUTPUT_HZ)
+        } else if (name == GLOBAL_WL_SUBCOMPOSITOR || iface == IFACE_WL_SUBCOMPOSITOR) {
+            c.objects.insert(new_id, ObjectKind.Subcompositor)
+        } else if (name == GLOBAL_WL_DATA_DEVICE_MANAGER || iface == IFACE_WL_DATA_DEVICE_MANAGER) {
+            c.objects.insert(new_id, ObjectKind.DataDeviceManager)
+        } else if (name == GLOBAL_WP_VIEWPORTER || iface == IFACE_WP_VIEWPORTER) {
+            c.objects.insert(new_id, ObjectKind.Viewporter)
+        }
+    }
+}
+
+priv fn dispatch_compositor(mut c: ServerClient, hdr: WireHeader, payload: [u8]) {
+    let pos: u64 = 0
+    let limit = payload.len()
+    if (hdr.opcode == WL_COMPOSITOR_REQ_CREATE_SURFACE) {
+        let sid = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        c.objects.insert(sid, ObjectKind.Surface)
+        c.surfaces.push(ServerSurfaceState {
+            id: sid
+            xdg_surface_id: 0
+            toplevel_id: 0
+            role: SurfaceRole.None
+            app_id: ""
+            title: ""
+            pending_buffer_id: 0
+            pending_attach: false
+            current_buffer_id: 0
+            pending_frame_cbs: []
+            buffer_scale: 1
+            min_w: 0
+            min_h: 0
+            max_w: 0
+            max_h: 0
+            viewport_id: 0
+            viewport_w: -1
+            viewport_h: -1
+            configured: false
+            commit_seq: 0
+        })
+    } else if (hdr.opcode == WL_COMPOSITOR_REQ_CREATE_REGION) {
+        let rid = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        c.objects.insert(rid, ObjectKind.Region)
+    }
+}
+
+priv fn dispatch_shm(mut c: ServerClient, hdr: WireHeader, payload: [u8]) {
+    let pos: u64 = 0
+    let limit = payload.len()
+    if (hdr.opcode == WL_SHM_REQ_CREATE_POOL) {
+        let pool_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        let size_i32 = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+        if (size_i32 <= 0) {
+            send_display_error(mut c, hdr.object_id, 2, "invalid shm pool size")
+            return
+        }
+        let fd = pop_rx_fd(mut c)
+        if (fd < 0) {
+            send_display_error(mut c, hdr.object_id, 1, "shm pool without fd")
+            return
+        }
+        c.objects.insert(pool_id, ObjectKind.ShmPool)
+        let serial = c.next_pool_serial
+        c.next_pool_serial += 1
+        c.pools.push(ShmPoolState {
+            id: pool_id
+            fd: fd
+            size: size_i32.to_u64()
+            serial: serial
+            destroyed: false
+            ref_count: 0
+        })
+    }
+}
+
+priv fn dispatch_shm_pool(mut c: ServerClient, hdr: WireHeader, payload: [u8]) {
+    let pos: u64 = 0
+    let limit = payload.len()
+    if (hdr.opcode == WL_SHM_POOL_REQ_CREATE_BUFFER) {
+        let buf_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        let offset = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+        let width = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+        let height = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+        let stride = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+        let format = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        let .Some(pidx) = find_pool_idx(c.pools.view_of(), hdr.object_id) else {
+            send_display_error(mut c, hdr.object_id, 0, "unknown shm pool")
+            return
+        }
+        let pool_size = c.pools[pidx].size
+        let ok = try {
+            validate_shm_buffer_bounds(offset, width, height, stride, format, pool_size)?
+            true
+        } catch {
+            WireError.Protocol(_) => {
+                send_display_error(mut c, hdr.object_id, 0, "invalid shm format")
+                false
+            }
+            _ => {
+                send_display_error(mut c, hdr.object_id, 2, "shm buffer out of bounds")
+                false
+            }
+        }
+        if (!ok) {
+            return
+        }
+        c.objects.insert(buf_id, ObjectKind.Buffer)
+        c.pools[pidx].ref_count += 1
+        c.buffers.push(ShmBufferState {
+            id: buf_id
+            pool_serial: c.pools[pidx].serial
+            offset: offset.to_u32()
+            width: width.to_u32()
+            height: height.to_u32()
+            stride: stride.to_u32()
+            format: format
+            is_dmabuf: false
+            dmabuf_fd: -1
+        })
+    } else if (hdr.opcode == WL_SHM_POOL_REQ_DESTROY) {
+        if (find_pool_idx(c.pools.view_of(), hdr.object_id) is .Some(pidx)) {
+            c.pools[pidx].destroyed = true
+            reap_pool(mut c, pidx)
+        }
+        destroy_object(mut c, hdr.object_id)
+    } else if (hdr.opcode == WL_SHM_POOL_REQ_RESIZE) {
+        let new_size_i32 = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+        if (new_size_i32 < 0) {
+            send_display_error(mut c, hdr.object_id, 2, "invalid shm pool resize")
+            return
+        }
+        let new_size = new_size_i32.to_u64()
+        if (find_pool_idx(c.pools.view_of(), hdr.object_id) is .Some(pidx)) {
+            if (new_size < c.pools[pidx].size) {
+                send_display_error(mut c, hdr.object_id, 2, "shm pool cannot shrink")
+                return
+            }
+            c.pools[pidx].size = new_size
+        }
+    }
+}
+
+priv fn dispatch_buffer(mut c: ServerClient, hdr: WireHeader) {
+    if (hdr.opcode == WL_BUFFER_REQ_DESTROY) {
+        if (find_buffer_idx(c.buffers.view_of(), hdr.object_id) is .Some(bidx)) {
+            if (c.buffers[bidx].dmabuf_fd >= 0) {
+                c.closed_fds.push(c.buffers[bidx].dmabuf_fd)
+            }
+            let serial = c.buffers[bidx].pool_serial
+            if (serial != 0 && find_pool_by_serial(c.pools.view_of(), serial) is .Some(pidx)) {
+                if (c.pools[pidx].ref_count > 0) {
+                    c.pools[pidx].ref_count -= 1
+                }
+                reap_pool(mut c, pidx)
+            }
+        }
+        remove_buffer(mut c.buffers, hdr.object_id)
+        let _r = c.objects.remove(hdr.object_id)
+        if (hdr.object_id < SERVER_ID_START) {
+            send_delete_id(mut c, hdr.object_id)
+        }
+    }
+}
+
+priv fn surface_destroy(mut c: ServerClient, mut next_serial: u32, sidx: u64, surface_id: u32) {
+    let cbs = std.mem.take(mut c.surfaces[sidx].pending_frame_cbs)
+    for i in 0..cbs.len() {
+        send_delete_id(mut c, cbs[i])
+    }
+    remove_surface_state(mut c.surfaces, surface_id)
+    if (c.focus_surface == surface_id) {
+        c.focus_surface = 0
+    }
+    sync_focus(mut c, mut next_serial)
+    destroy_object(mut c, surface_id)
+}
+
+priv fn surface_commit(mut c: ServerClient, mut next_serial: u32, sidx: u64, surface_id: u32) {
+    let buf_id = c.surfaces[sidx].pending_buffer_id
+    let attached = c.surfaces[sidx].pending_attach
+    let was_mapped = c.surfaces[sidx].current_buffer_id != 0
+    let cbs = std.mem.take(mut c.surfaces[sidx].pending_frame_cbs)
+    c.surfaces[sidx].pending_buffer_id = 0
+    c.surfaces[sidx].pending_attach = false
+    if (attached) {
+        c.surfaces[sidx].current_buffer_id = buf_id
+        if (buf_id == 0 && c.focus_surface == surface_id) {
+            c.focus_surface = 0
+        }
+        if (buf_id != 0 && !was_mapped && c.surfaces[sidx].role == .Toplevel) {
+            c.focus_surface = surface_id
+        }
+    }
+    if (buf_id != 0) {
+        if (find_buffer_idx(c.buffers.view_of(), buf_id) is .Some(bidx)) {
+            c.surfaces[sidx].commit_seq += 1
+            if (c.buffers[bidx].width > 1 && c.buffers[bidx].height > 1) {
+                c.real_commits += 1
+            }
+            if (c.fd >= 0) {
+                let buf = c.buffers[bidx]
+                let fd = if (buf.is_dmabuf) {
+                    buf.dmabuf_fd
+                } else if (find_pool_by_serial(c.pools.view_of(), buf.pool_serial) is .Some(pidx)) {
+                    c.pools[pidx].fd
+                } else {
+                    -1
+                }
+                c.committed_bufs.push(CommittedBuffer { buf: buf, fd: fd })
+            }
+            send_buffer_release(mut c, buf_id)
+        }
+    }
+    if (!c.surfaces[sidx].configured && c.surfaces[sidx].xdg_surface_id != 0) {
+        c.surfaces[sidx].configured = true
+        let ser = next_serial
+        next_serial += 1
+        send_xdg_configure(mut c, c.surfaces[sidx].xdg_surface_id, c.surfaces[sidx].toplevel_id, ser)
+    }
+    sync_focus(mut c, mut next_serial)
+    for i in 0..cbs.len() {
+        send_callback_done(mut c, cbs[i], next_serial)
+        next_serial += 1
+        send_delete_id(mut c, cbs[i])
+    }
+}
+
+priv fn dispatch_surface(
+    mut c: ServerClient,
+    mut next_serial: u32,
+    hdr: WireHeader,
+    payload: [u8]
+) {
+    let .Some(sidx) = find_surface_idx(c.surfaces.view_of(), hdr.object_id) else {
+        return
+    }
+    let pos: u64 = 0
+    let limit = payload.len()
+    if (hdr.opcode == WL_SURFACE_REQ_DESTROY) {
+        surface_destroy(mut c, mut next_serial, sidx, hdr.object_id)
+    } else if (hdr.opcode == WL_SURFACE_REQ_ATTACH) {
+        let buf_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        c.surfaces[sidx].pending_buffer_id = buf_id
+        c.surfaces[sidx].pending_attach = true
+    } else if (hdr.opcode == WL_SURFACE_REQ_FRAME) {
+        let cb_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        c.surfaces[sidx].pending_frame_cbs.push(cb_id)
+    } else if (hdr.opcode == WL_SURFACE_REQ_SET_BUFFER_SCALE) {
+        let scale = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+        if (scale > 0) {
+            c.surfaces[sidx].buffer_scale = scale
+        }
+    } else if (hdr.opcode == WL_SURFACE_REQ_SET_OPAQUE_REGION || hdr.opcode == WL_SURFACE_REQ_SET_INPUT_REGION) {
+        let _region_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+    } else if (hdr.opcode == WL_SURFACE_REQ_COMMIT) {
+        surface_commit(mut c, mut next_serial, sidx, hdr.object_id)
+    }
+}
+
+priv fn dispatch_xdg_wm_base(
+    mut c: ServerClient,
+    mut next_serial: u32,
+    hdr: WireHeader,
+    payload: [u8]
+) {
+    let pos: u64 = 0
+    let limit = payload.len()
+    if (hdr.opcode == XDG_WM_BASE_REQ_DESTROY) {
+        if (c.wm_base_id == hdr.object_id) {
+            c.wm_base_id = 0
+        }
+        destroy_object(mut c, hdr.object_id)
+    } else if (hdr.opcode == XDG_WM_BASE_REQ_GET_XDG_SURFACE) {
+        let xdg_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        let surf_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        c.objects.insert(xdg_id, ObjectKind.XdgSurface)
+        if (find_surface_idx(c.surfaces.view_of(), surf_id) is .Some(sidx)) {
+            c.surfaces[sidx].xdg_surface_id = xdg_id
+        }
+    }
+}
+
+priv fn dispatch_xdg_surface(
+    mut c: ServerClient,
+    mut next_serial: u32,
+    hdr: WireHeader,
+    payload: [u8]
+) {
+    let pos: u64 = 0
+    let limit = payload.len()
+    if (hdr.opcode == XDG_SURFACE_REQ_DESTROY) {
+        destroy_object(mut c, hdr.object_id)
+    } else if (hdr.opcode == XDG_SURFACE_REQ_GET_TOPLEVEL) {
+        let tl_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        c.objects.insert(tl_id, ObjectKind.XdgToplevel)
+        if (find_surface_by_xdg(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
+            c.surfaces[sidx].toplevel_id = tl_id
+            c.surfaces[sidx].role = SurfaceRole.Toplevel
+            if (!c.surfaces[sidx].configured) {
+                c.surfaces[sidx].configured = true
+                let ser = next_serial
+                next_serial += 1
+                send_xdg_configure(mut c, hdr.object_id, tl_id, ser)
+            }
+        }
+    } else if (hdr.opcode == XDG_SURFACE_REQ_SET_WINDOW_GEOMETRY) {
+        let _x = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+        let _y = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+        let _w = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+        let _h = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+    }
+}
+
+priv fn dispatch_xdg_toplevel(mut c: ServerClient, hdr: WireHeader, payload: [u8]) {
+    let pos: u64 = 0
+    let limit = payload.len()
+    if (hdr.opcode == XDG_TOPLEVEL_REQ_DESTROY) {
+        destroy_object(mut c, hdr.object_id)
+    } else if (hdr.opcode == XDG_TOPLEVEL_REQ_SET_TITLE) {
+        let title = decode_string(payload, mut pos, limit) catch { _ => { return } }
+        if (find_surface_by_toplevel(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
+            c.surfaces[sidx].title = title
+        }
+    } else if (hdr.opcode == XDG_TOPLEVEL_REQ_SET_APP_ID) {
+        let app_id = decode_string(payload, mut pos, limit) catch { _ => { return } }
+        if (find_surface_by_toplevel(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
+            c.surfaces[sidx].app_id = app_id
+        }
+    } else if (hdr.opcode == XDG_TOPLEVEL_REQ_SET_MAX_SIZE) {
+        let w = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+        let h = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+        if (find_surface_by_toplevel(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
+            c.surfaces[sidx].max_w = w
+            c.surfaces[sidx].max_h = h
+        }
+    } else if (hdr.opcode == XDG_TOPLEVEL_REQ_SET_MIN_SIZE) {
+        let w = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+        let h = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+        if (find_surface_by_toplevel(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
+            c.surfaces[sidx].min_w = w
+            c.surfaces[sidx].min_h = h
+        }
+    }
+}
+
+priv fn dispatch_seat(
+    mut c: ServerClient,
+    mut next_serial: u32,
+    hdr: WireHeader,
+    payload: [u8]
+) {
+    let pos: u64 = 0
+    let limit = payload.len()
+    if (hdr.opcode == WL_SEAT_REQ_GET_POINTER) {
+        let pid = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        c.objects.insert(pid, ObjectKind.Pointer)
+        c.pointer_id = pid
+        c.pointer_entered = 0
+        sync_focus(mut c, mut next_serial)
+    } else if (hdr.opcode == WL_SEAT_REQ_GET_KEYBOARD) {
+        let kid = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        c.objects.insert(kid, ObjectKind.Keyboard)
+        c.keyboard_id = kid
+        if (c.fd >= 0) {
+            // An unsent keymap keeps its earlier place in the stream.
+            if (c.pending_keymap_kid == 0) {
+                c.keymap_at = c.tx_buf.len()
+            }
+            c.pending_keymap_kid = kid
+        } else {
+            send_keyboard_keymap_and_repeat(mut c, kid)
+        }
+        c.keyboard_entered = 0
+        sync_focus(mut c, mut next_serial)
+    } else if (hdr.opcode == WL_SEAT_REQ_GET_TOUCH) {
+        let tid = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        c.objects.insert(tid, ObjectKind.Touch)
+        c.touch_id = tid
+    } else if (hdr.opcode == 3) {
+        // wl_seat.release
+        destroy_object(mut c, hdr.object_id)
+    }
+}
+
+priv fn dispatch_region(mut c: ServerClient, hdr: WireHeader) {
+    // wl_region.destroy; add and subtract need no state here.
+    if (hdr.opcode == 0) {
+        destroy_object(mut c, hdr.object_id)
+    }
+}
+
+priv fn dispatch_output(mut c: ServerClient, hdr: WireHeader) {
+    // wl_output.release
+    if (hdr.opcode == 0) {
+        destroy_object(mut c, hdr.object_id)
+    }
+}
+
+priv fn dispatch_pointer(mut c: ServerClient, hdr: WireHeader) {
+    // wl_pointer.release (opcode 0 is set_cursor)
+    if (hdr.opcode == 1) {
+        if (c.pointer_id == hdr.object_id) {
+            c.pointer_id = 0
+            c.pointer_entered = 0
+        }
+        destroy_object(mut c, hdr.object_id)
+    }
+}
+
+priv fn dispatch_keyboard(mut c: ServerClient, hdr: WireHeader) {
+    // wl_keyboard.release
+    if (hdr.opcode == 0) {
+        if (c.keyboard_id == hdr.object_id) {
+            c.keyboard_id = 0
+            c.keyboard_entered = 0
+        }
+        if (c.pending_keymap_kid == hdr.object_id) {
+            c.pending_keymap_kid = 0
+            c.keymap_at = 0
+        }
+        destroy_object(mut c, hdr.object_id)
+    }
+}
+
+priv fn dispatch_touch(mut c: ServerClient, hdr: WireHeader) {
+    // wl_touch.release
+    if (hdr.opcode == 0) {
+        if (c.touch_id == hdr.object_id) {
+            c.touch_id = 0
+        }
+        destroy_object(mut c, hdr.object_id)
+    }
+}
+
+priv fn dispatch_subcompositor(mut c: ServerClient, hdr: WireHeader, payload: [u8]) {
+    let pos: u64 = 0
+    let limit = payload.len()
+    if (hdr.opcode == WL_SUBCOMPOSITOR_REQ_DESTROY) {
+        destroy_object(mut c, hdr.object_id)
+    } else if (hdr.opcode == WL_SUBCOMPOSITOR_REQ_GET_SUBSURFACE) {
+        let sub_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        let _surf_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        let _parent_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        c.objects.insert(sub_id, ObjectKind.Subsurface)
+    }
+}
+
+priv fn dispatch_subsurface(mut c: ServerClient, hdr: WireHeader) {
+    if (hdr.opcode == WL_SUBSURFACE_REQ_DESTROY) {
+        destroy_object(mut c, hdr.object_id)
+    }
+}
+
+priv fn dispatch_data_device_manager(mut c: ServerClient, hdr: WireHeader, payload: [u8]) {
+    let pos: u64 = 0
+    let limit = payload.len()
+    if (hdr.opcode == WL_DATA_DEVICE_MANAGER_REQ_CREATE_DATA_SOURCE) {
+        let src_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        c.objects.insert(src_id, ObjectKind.DataSource)
+    } else if (hdr.opcode == WL_DATA_DEVICE_MANAGER_REQ_GET_DATA_DEVICE) {
+        let dev_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        let _seat_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        c.objects.insert(dev_id, ObjectKind.DataDevice)
+    }
+}
+
+priv fn dispatch_data_source(mut c: ServerClient, hdr: WireHeader, payload: [u8]) {
+    let pos: u64 = 0
+    let limit = payload.len()
+    if (hdr.opcode == WL_DATA_SOURCE_REQ_OFFER) {
+        let _mime = decode_string(payload, mut pos, limit) catch { _ => { return } }
+    } else if (hdr.opcode == WL_DATA_SOURCE_REQ_DESTROY) {
+        destroy_object(mut c, hdr.object_id)
+    } else if (hdr.opcode == WL_DATA_SOURCE_REQ_SET_ACTIONS) {
+        let _actions = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+    }
+}
+
+priv fn dispatch_data_device(
+    mut c: ServerClient,
+    clipboard_allowed: bool,
+    hdr: WireHeader,
+    payload: [u8]
+) {
+    let pos: u64 = 0
+    let limit = payload.len()
+    if (hdr.opcode == WL_DATA_DEVICE_REQ_START_DRAG) {
+        let _source_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        let _origin_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        let _icon_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        let _serial = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+    } else if (hdr.opcode == WL_DATA_DEVICE_REQ_SET_SELECTION) {
+        let source_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        let _serial = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        if (!clipboard_allowed && source_id != 0) {
+            send_data_source_cancelled(mut c, source_id)
+        }
+    } else if (hdr.opcode == WL_DATA_DEVICE_REQ_RELEASE) {
+        destroy_object(mut c, hdr.object_id)
+    }
+}
+
+priv fn dispatch_viewporter(mut c: ServerClient, hdr: WireHeader, payload: [u8]) {
+    let pos: u64 = 0
+    let limit = payload.len()
+    if (hdr.opcode == WP_VIEWPORTER_REQ_DESTROY) {
+        destroy_object(mut c, hdr.object_id)
+    } else if (hdr.opcode == WP_VIEWPORTER_REQ_GET_VIEWPORT) {
+        let vp_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        let surf_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        c.objects.insert(vp_id, ObjectKind.Viewport)
+        if (find_surface_idx(c.surfaces.view_of(), surf_id) is .Some(sidx)) {
+            c.surfaces[sidx].viewport_id = vp_id
+        }
+    }
+}
+
+priv fn dispatch_viewport(mut c: ServerClient, hdr: WireHeader, payload: [u8]) {
+    let pos: u64 = 0
+    let limit = payload.len()
+    if (hdr.opcode == WP_VIEWPORT_REQ_DESTROY) {
+        if (find_surface_by_viewport(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
+            c.surfaces[sidx].viewport_id = 0
+            c.surfaces[sidx].viewport_w = -1
+            c.surfaces[sidx].viewport_h = -1
+        }
+        destroy_object(mut c, hdr.object_id)
+    } else if (hdr.opcode == WP_VIEWPORT_REQ_SET_SOURCE) {
+        let _x = decode_fixed(payload, mut pos, limit) catch { _ => { return } }
+        let _y = decode_fixed(payload, mut pos, limit) catch { _ => { return } }
+        let _w = decode_fixed(payload, mut pos, limit) catch { _ => { return } }
+        let _h = decode_fixed(payload, mut pos, limit) catch { _ => { return } }
+    } else if (hdr.opcode == WP_VIEWPORT_REQ_SET_DESTINATION) {
+        let w = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+        let h = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+        if (!validate_viewport_dest(w, h)) {
+            send_display_error(mut c, hdr.object_id, 0, "invalid viewport destination")
+            return
+        }
+        if (find_surface_by_viewport(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
+            c.surfaces[sidx].viewport_w = w
+            c.surfaces[sidx].viewport_h = h
+        }
+    }
+}
+
+priv fn discard_dmabuf_params(mut c: ServerClient, pidx: u64) {
+    let fd = c.dmabuf_params[pidx].fd
+    if (fd >= 0) {
+        c.closed_fds.push(fd)
+    }
+    c.dmabuf_params[pidx].fd = -1
+    c.dmabuf_params[pidx].has_plane0 = false
+    c.dmabuf_params[pidx].used = true
+}
+
+priv fn create_dmabuf_buffer(
+    mut c: ServerClient,
+    pidx: u64,
+    buf_id: u32,
+    width: i32,
+    height: i32,
+    format: u32
+) {
+    let p = c.dmabuf_params[pidx]
+    c.dmabuf_params[pidx].fd = -1
+    c.dmabuf_params[pidx].has_plane0 = false
+    c.dmabuf_params[pidx].used = true
+    c.objects.insert(buf_id, ObjectKind.Buffer)
+    c.buffers.push(ShmBufferState {
+        id: buf_id
+        pool_serial: 0
+        offset: p.offset
+        width: width.to_u32()
+        height: height.to_u32()
+        stride: p.stride
+        format: format
+        is_dmabuf: true
+        dmabuf_fd: p.fd
+    })
+}
+
+priv fn dispatch_dmabuf(mut c: ServerClient, hdr: WireHeader, payload: [u8]) {
+    let pos: u64 = 0
+    let limit = payload.len()
+    if (hdr.opcode == ZWP_LINUX_DMABUF_REQ_DESTROY) {
+        destroy_object(mut c, hdr.object_id)
+    } else if (hdr.opcode == ZWP_LINUX_DMABUF_REQ_CREATE_PARAMS) {
+        let params_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+        c.objects.insert(params_id, ObjectKind.DmabufParams)
+        c.dmabuf_params.push(DmabufParamsState {
+            id: params_id
+            fd: -1
+            offset: 0
+            stride: 0
+            mod_hi: 0
+            mod_lo: 0
+            has_plane0: false
+            used: false
+        })
+    }
+}
+
+priv fn dmabuf_params_add(mut c: ServerClient, hdr: WireHeader, payload: [u8]) {
+    let pos: u64 = 0
+    let limit = payload.len()
+    let plane_idx = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+    let offset = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+    let stride = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+    let mod_hi = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+    let mod_lo = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+    let plane_fd = pop_rx_fd(mut c)
+    if (plane_idx == 0) {
+        if (find_dmabuf_params_idx(c.dmabuf_params.view_of(), hdr.object_id) is .Some(pidx)) {
+            if (!c.dmabuf_params[pidx].used && !c.dmabuf_params[pidx].has_plane0) {
+                c.dmabuf_params[pidx].fd = plane_fd
+                c.dmabuf_params[pidx].offset = offset
+                c.dmabuf_params[pidx].stride = stride
+                c.dmabuf_params[pidx].mod_hi = mod_hi
+                c.dmabuf_params[pidx].mod_lo = mod_lo
+                c.dmabuf_params[pidx].has_plane0 = true
+            } else if (plane_fd >= 0) {
+                c.closed_fds.push(plane_fd)
+            }
+        } else if (plane_fd >= 0) {
+            c.closed_fds.push(plane_fd)
+        }
+    } else if (plane_fd >= 0) {
+        c.closed_fds.push(plane_fd)
+    }
+}
+
+priv fn dmabuf_params_create(mut c: ServerClient, hdr: WireHeader, payload: [u8]) {
+    let pos: u64 = 0
+    let limit = payload.len()
+    let width = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+    let height = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+    let format = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+    let flags = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+    let .Some(pidx) = find_dmabuf_params_idx(c.dmabuf_params.view_of(), hdr.object_id) else {
+        send_dmabuf_params_failed(mut c, hdr.object_id)
+        return
+    }
+    let p = c.dmabuf_params[pidx]
+    if (p.used || flags != 0 || !p.has_plane0 || !validate_dmabuf_params(width, height, format, p.offset, p.stride, p.mod_hi, p.mod_lo)) {
+        discard_dmabuf_params(mut c, pidx)
+        send_dmabuf_params_failed(mut c, hdr.object_id)
+        return
+    }
+    if (c.next_server_id == 0xFFFFFFFF) {
+        discard_dmabuf_params(mut c, pidx)
+        send_dmabuf_params_failed(mut c, hdr.object_id)
+        return
+    }
+    let buf_id = c.next_server_id
+    c.next_server_id += 1
+    create_dmabuf_buffer(mut c, pidx, buf_id, width, height, format)
+    send_dmabuf_params_created(mut c, hdr.object_id, buf_id)
+}
+
+priv fn dmabuf_params_create_immed(mut c: ServerClient, hdr: WireHeader, payload: [u8]) {
+    let pos: u64 = 0
+    let limit = payload.len()
+    let buf_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+    let width = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+    let height = decode_i32(payload, mut pos, limit) catch { _ => { return } }
+    let format = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+    let flags = decode_u32(payload, mut pos, limit) catch { _ => { return } }
+    let .Some(pidx) = find_dmabuf_params_idx(c.dmabuf_params.view_of(), hdr.object_id) else {
+        send_display_error(mut c, hdr.object_id, 0, "unknown dmabuf params")
+        return
+    }
+    let p = c.dmabuf_params[pidx]
+    if (p.used || flags != 0 || !p.has_plane0 || !validate_dmabuf_params(width, height, format, p.offset, p.stride, p.mod_hi, p.mod_lo)) {
+        discard_dmabuf_params(mut c, pidx)
+        send_display_error(mut c, hdr.object_id, 2, "invalid dmabuf params")
+        return
+    }
+    create_dmabuf_buffer(mut c, pidx, buf_id, width, height, format)
+}
+
+priv fn dispatch_dmabuf_params(mut c: ServerClient, hdr: WireHeader, payload: [u8]) {
+    if (hdr.opcode == ZWP_LINUX_BUFFER_PARAMS_REQ_DESTROY) {
+        if (find_dmabuf_params_idx(c.dmabuf_params.view_of(), hdr.object_id) is .Some(pidx)) {
+            if (c.dmabuf_params[pidx].fd >= 0) {
+                c.closed_fds.push(c.dmabuf_params[pidx].fd)
+            }
+        }
+        remove_dmabuf_params(mut c.dmabuf_params, hdr.object_id)
+        destroy_object(mut c, hdr.object_id)
+    } else if (hdr.opcode == ZWP_LINUX_BUFFER_PARAMS_REQ_ADD) {
+        dmabuf_params_add(mut c, hdr, payload)
+    } else if (hdr.opcode == ZWP_LINUX_BUFFER_PARAMS_REQ_CREATE) {
+        dmabuf_params_create(mut c, hdr, payload)
+    } else if (hdr.opcode == ZWP_LINUX_BUFFER_PARAMS_REQ_CREATE_IMMED) {
+        dmabuf_params_create_immed(mut c, hdr, payload)
+    }
+}
+
 priv fn dispatch_message(
     mut c: ServerClient,
     mut next_serial: u32,
@@ -780,681 +1542,37 @@ priv fn dispatch_message(
         send_display_error(mut c, hdr.object_id, 0, "unknown object")
         return
     }
-    let pos: u64 = 0
-    let limit = payload.len()
     match (kind) {
-        .Display => {
-            if (hdr.opcode == WL_DISPLAY_REQ_SYNC) {
-                let cb_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                send_callback_done(mut c, cb_id, next_serial)
-                next_serial += 1
-                send_delete_id(mut c, cb_id)
-            } else if (hdr.opcode == WL_DISPLAY_REQ_GET_REGISTRY) {
-                let reg_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                c.objects.insert(reg_id, ObjectKind.Registry)
-                send_registry_global(mut c, reg_id, GLOBAL_WL_COMPOSITOR, IFACE_WL_COMPOSITOR, VER_WL_COMPOSITOR)
-                send_registry_global(mut c, reg_id, GLOBAL_WL_SHM, IFACE_WL_SHM, VER_WL_SHM)
-                send_registry_global(mut c, reg_id, GLOBAL_XDG_WM_BASE, IFACE_XDG_WM_BASE, VER_XDG_WM_BASE)
-                send_registry_global(mut c, reg_id, GLOBAL_WL_SEAT, IFACE_WL_SEAT, VER_WL_SEAT)
-                send_registry_global(mut c, reg_id, GLOBAL_LINUX_DMABUF, IFACE_LINUX_DMABUF, VER_LINUX_DMABUF)
-                send_registry_global(mut c, reg_id, GLOBAL_WL_OUTPUT, IFACE_WL_OUTPUT, VER_WL_OUTPUT)
-                send_registry_global(mut c, reg_id, GLOBAL_WL_SUBCOMPOSITOR, IFACE_WL_SUBCOMPOSITOR, VER_WL_SUBCOMPOSITOR)
-                send_registry_global(mut c, reg_id, GLOBAL_WL_DATA_DEVICE_MANAGER, IFACE_WL_DATA_DEVICE_MANAGER, VER_WL_DATA_DEVICE_MANAGER)
-                send_registry_global(mut c, reg_id, GLOBAL_WP_VIEWPORTER, IFACE_WP_VIEWPORTER, VER_WP_VIEWPORTER)
-            }
-        }
-        .Registry => {
-            if (hdr.opcode == WL_REGISTRY_REQ_BIND) {
-                let name = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let iface = decode_string(payload, mut pos, limit) catch { _ => { return } }
-                let _ver = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let new_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                if (name == GLOBAL_WL_COMPOSITOR || iface == IFACE_WL_COMPOSITOR) {
-                    c.objects.insert(new_id, ObjectKind.Compositor)
-                } else if (name == GLOBAL_WL_SHM || iface == IFACE_WL_SHM) {
-                    c.objects.insert(new_id, ObjectKind.Shm)
-                    send_shm_format(mut c, new_id, WL_SHM_FORMAT_ARGB8888)
-                    send_shm_format(mut c, new_id, WL_SHM_FORMAT_XRGB8888)
-                    send_shm_format(mut c, new_id, WL_SHM_FORMAT_ABGR8888)
-                    send_shm_format(mut c, new_id, WL_SHM_FORMAT_XBGR8888)
-                } else if (name == GLOBAL_XDG_WM_BASE || iface == IFACE_XDG_WM_BASE) {
-                    c.objects.insert(new_id, ObjectKind.XdgWmBase)
-                    c.wm_base_id = new_id
-                    send_ping(mut c, next_serial)
-                    next_serial += 1
-                } else if (name == GLOBAL_WL_SEAT || iface == IFACE_WL_SEAT) {
-                    c.objects.insert(new_id, ObjectKind.Seat)
-                    send_seat_info(mut c, new_id)
-                } else if (name == GLOBAL_LINUX_DMABUF || iface == IFACE_LINUX_DMABUF) {
-                    c.objects.insert(new_id, ObjectKind.Dmabuf)
-                    send_dmabuf_formats(mut c, new_id)
-                } else if (name == GLOBAL_WL_OUTPUT || iface == IFACE_WL_OUTPUT) {
-                    c.objects.insert(new_id, ObjectKind.Output)
-                    send_output_info(mut c, new_id, out_w, out_h, DEFAULT_OUTPUT_HZ)
-                } else if (name == GLOBAL_WL_SUBCOMPOSITOR || iface == IFACE_WL_SUBCOMPOSITOR) {
-                    c.objects.insert(new_id, ObjectKind.Subcompositor)
-                } else if (name == GLOBAL_WL_DATA_DEVICE_MANAGER || iface == IFACE_WL_DATA_DEVICE_MANAGER) {
-                    c.objects.insert(new_id, ObjectKind.DataDeviceManager)
-                } else if (name == GLOBAL_WP_VIEWPORTER || iface == IFACE_WP_VIEWPORTER) {
-                    c.objects.insert(new_id, ObjectKind.Viewporter)
-                }
-            }
-        }
-        .Compositor => {
-            if (hdr.opcode == WL_COMPOSITOR_REQ_CREATE_SURFACE) {
-                let sid = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                c.objects.insert(sid, ObjectKind.Surface)
-                c.surfaces.push(ServerSurfaceState {
-                    id: sid
-                    xdg_surface_id: 0
-                    toplevel_id: 0
-                    role: SurfaceRole.None
-                    app_id: ""
-                    title: ""
-                    pending_buffer_id: 0
-                    pending_attach: false
-                    current_buffer_id: 0
-                    pending_frame_cbs: []
-                    buffer_scale: 1
-                    min_w: 0
-                    min_h: 0
-                    max_w: 0
-                    max_h: 0
-                    viewport_id: 0
-                    viewport_w: -1
-                    viewport_h: -1
-                    configured: false
-                    commit_seq: 0
-                })
-            } else if (hdr.opcode == WL_COMPOSITOR_REQ_CREATE_REGION) {
-                let rid = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                c.objects.insert(rid, ObjectKind.Region)
-            }
-        }
-        .Shm => {
-            if (hdr.opcode == WL_SHM_REQ_CREATE_POOL) {
-                let pool_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let size_i32 = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-                if (size_i32 <= 0) {
-                    send_display_error(mut c, hdr.object_id, 2, "invalid shm pool size")
-                    return
-                }
-                let fd = pop_rx_fd(mut c)
-                if (fd < 0) {
-                    send_display_error(mut c, hdr.object_id, 1, "shm pool without fd")
-                    return
-                }
-                c.objects.insert(pool_id, ObjectKind.ShmPool)
-                let serial = c.next_pool_serial
-                c.next_pool_serial += 1
-                c.pools.push(ShmPoolState {
-                    id: pool_id
-                    fd: fd
-                    size: size_i32.to_u64()
-                    serial: serial
-                    destroyed: false
-                    ref_count: 0
-                })
-            }
-        }
-        .ShmPool => {
-            if (hdr.opcode == WL_SHM_POOL_REQ_CREATE_BUFFER) {
-                let buf_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let offset = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-                let width = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-                let height = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-                let stride = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-                let format = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let .Some(pidx) = find_pool_idx(c.pools.view_of(), hdr.object_id) else {
-                    send_display_error(mut c, hdr.object_id, 0, "unknown shm pool")
-                    return
-                }
-                let pool_size = c.pools[pidx].size
-                let ok = try {
-                    validate_shm_buffer_bounds(offset, width, height, stride, format, pool_size)?
-                    true
-                } catch {
-                    WireError.Protocol(_) => {
-                        send_display_error(mut c, hdr.object_id, 0, "invalid shm format")
-                        false
-                    }
-                    _ => {
-                        send_display_error(mut c, hdr.object_id, 2, "shm buffer out of bounds")
-                        false
-                    }
-                }
-                if (!ok) {
-                    return
-                }
-                c.objects.insert(buf_id, ObjectKind.Buffer)
-                c.pools[pidx].ref_count += 1
-                c.buffers.push(ShmBufferState {
-                    id: buf_id
-                    pool_serial: c.pools[pidx].serial
-                    offset: offset.to_u32()
-                    width: width.to_u32()
-                    height: height.to_u32()
-                    stride: stride.to_u32()
-                    format: format
-                    is_dmabuf: false
-                    dmabuf_fd: -1
-                })
-            } else if (hdr.opcode == WL_SHM_POOL_REQ_DESTROY) {
-                if (find_pool_idx(c.pools.view_of(), hdr.object_id) is .Some(pidx)) {
-                    c.pools[pidx].destroyed = true
-                    reap_pool(mut c, pidx)
-                }
-                let _r = c.objects.remove(hdr.object_id)
-                send_delete_id(mut c, hdr.object_id)
-            } else if (hdr.opcode == WL_SHM_POOL_REQ_RESIZE) {
-                let new_size_i32 = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-                if (new_size_i32 < 0) {
-                    send_display_error(mut c, hdr.object_id, 2, "invalid shm pool resize")
-                    return
-                }
-                let new_size = new_size_i32.to_u64()
-                if (find_pool_idx(c.pools.view_of(), hdr.object_id) is .Some(pidx)) {
-                    if (new_size < c.pools[pidx].size) {
-                        send_display_error(mut c, hdr.object_id, 2, "shm pool cannot shrink")
-                        return
-                    }
-                    c.pools[pidx].size = new_size
-                }
-            }
-        }
-        .Buffer => {
-            if (hdr.opcode == WL_BUFFER_REQ_DESTROY) {
-                if (find_buffer_idx(c.buffers.view_of(), hdr.object_id) is .Some(bidx)) {
-                    if (c.buffers[bidx].dmabuf_fd >= 0) {
-                        c.closed_fds.push(c.buffers[bidx].dmabuf_fd)
-                    }
-                    let serial = c.buffers[bidx].pool_serial
-                    if (serial != 0 && find_pool_by_serial(c.pools.view_of(), serial) is .Some(pidx)) {
-                        if (c.pools[pidx].ref_count > 0) {
-                            c.pools[pidx].ref_count -= 1
-                        }
-                        reap_pool(mut c, pidx)
-                    }
-                }
-                remove_buffer(mut c.buffers, hdr.object_id)
-                let _r = c.objects.remove(hdr.object_id)
-                if (hdr.object_id < SERVER_ID_START) {
-                    send_delete_id(mut c, hdr.object_id)
-                }
-            }
-        }
-        .Surface => {
-            let .Some(sidx) = find_surface_idx(c.surfaces.view_of(), hdr.object_id) else {
-                return
-            }
-            if (hdr.opcode == WL_SURFACE_REQ_DESTROY) {
-                let cbs = std.mem.take(mut c.surfaces[sidx].pending_frame_cbs)
-                for i in 0..cbs.len() {
-                    send_delete_id(mut c, cbs[i])
-                }
-                remove_surface_state(mut c.surfaces, hdr.object_id)
-                if (c.focus_surface == hdr.object_id) {
-                    c.focus_surface = 0
-                }
-                sync_focus(mut c, mut next_serial)
-                destroy_object(mut c, hdr.object_id)
-            } else if (hdr.opcode == WL_SURFACE_REQ_ATTACH) {
-                let buf_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                c.surfaces[sidx].pending_buffer_id = buf_id
-                c.surfaces[sidx].pending_attach = true
-            } else if (hdr.opcode == WL_SURFACE_REQ_FRAME) {
-                let cb_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                c.surfaces[sidx].pending_frame_cbs.push(cb_id)
-            } else if (hdr.opcode == WL_SURFACE_REQ_SET_BUFFER_SCALE) {
-                let scale = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-                if (scale > 0) {
-                    c.surfaces[sidx].buffer_scale = scale
-                }
-            } else if (hdr.opcode == WL_SURFACE_REQ_SET_OPAQUE_REGION || hdr.opcode == WL_SURFACE_REQ_SET_INPUT_REGION) {
-                let _region_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-            } else if (hdr.opcode == WL_SURFACE_REQ_COMMIT) {
-                let buf_id = c.surfaces[sidx].pending_buffer_id
-                let attached = c.surfaces[sidx].pending_attach
-                let was_mapped = c.surfaces[sidx].current_buffer_id != 0
-                let cbs = std.mem.take(mut c.surfaces[sidx].pending_frame_cbs)
-                c.surfaces[sidx].pending_buffer_id = 0
-                c.surfaces[sidx].pending_attach = false
-                if (attached) {
-                    c.surfaces[sidx].current_buffer_id = buf_id
-                    if (buf_id == 0 && c.focus_surface == hdr.object_id) {
-                        c.focus_surface = 0
-                    }
-                    if (buf_id != 0 && !was_mapped && c.surfaces[sidx].role == .Toplevel) {
-                        c.focus_surface = hdr.object_id
-                    }
-                }
-                if (buf_id != 0) {
-                    if (find_buffer_idx(c.buffers.view_of(), buf_id) is .Some(bidx)) {
-                        c.surfaces[sidx].commit_seq += 1
-                        if (c.buffers[bidx].width > 1 && c.buffers[bidx].height > 1) {
-                            c.real_commits += 1
-                        }
-                        if (c.fd >= 0) {
-                            let buf = c.buffers[bidx]
-                            let fd = if (buf.is_dmabuf) {
-                                buf.dmabuf_fd
-                            } else if (find_pool_by_serial(c.pools.view_of(), buf.pool_serial) is .Some(pidx)) {
-                                c.pools[pidx].fd
-                            } else {
-                                -1
-                            }
-                            c.committed_bufs.push(CommittedBuffer { buf: buf, fd: fd })
-                        }
-                        send_buffer_release(mut c, buf_id)
-                    }
-                }
-                if (!c.surfaces[sidx].configured && c.surfaces[sidx].xdg_surface_id != 0) {
-                    c.surfaces[sidx].configured = true
-                    let ser = next_serial
-                    next_serial += 1
-                    send_xdg_configure(mut c, c.surfaces[sidx].xdg_surface_id, c.surfaces[sidx].toplevel_id, ser)
-                }
-                sync_focus(mut c, mut next_serial)
-                for i in 0..cbs.len() {
-                    send_callback_done(mut c, cbs[i], next_serial)
-                    next_serial += 1
-                    send_delete_id(mut c, cbs[i])
-                }
-            }
-        }
-        .XdgWmBase => {
-            if (hdr.opcode == XDG_WM_BASE_REQ_DESTROY) {
-                if (c.wm_base_id == hdr.object_id) {
-                    c.wm_base_id = 0
-                }
-                let _r = c.objects.remove(hdr.object_id)
-                send_delete_id(mut c, hdr.object_id)
-            } else if (hdr.opcode == XDG_WM_BASE_REQ_GET_XDG_SURFACE) {
-                let xdg_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let surf_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                c.objects.insert(xdg_id, ObjectKind.XdgSurface)
-                if (find_surface_idx(c.surfaces.view_of(), surf_id) is .Some(sidx)) {
-                    c.surfaces[sidx].xdg_surface_id = xdg_id
-                }
-            }
-        }
-        .XdgSurface => {
-            if (hdr.opcode == XDG_SURFACE_REQ_DESTROY) {
-                let _r = c.objects.remove(hdr.object_id)
-                send_delete_id(mut c, hdr.object_id)
-            } else if (hdr.opcode == XDG_SURFACE_REQ_GET_TOPLEVEL) {
-                let tl_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                c.objects.insert(tl_id, ObjectKind.XdgToplevel)
-                if (find_surface_by_xdg(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
-                    c.surfaces[sidx].toplevel_id = tl_id
-                    c.surfaces[sidx].role = SurfaceRole.Toplevel
-                    if (!c.surfaces[sidx].configured) {
-                        c.surfaces[sidx].configured = true
-                        let ser = next_serial
-                        next_serial += 1
-                        send_xdg_configure(mut c, hdr.object_id, tl_id, ser)
-                    }
-                }
-            } else if (hdr.opcode == XDG_SURFACE_REQ_SET_WINDOW_GEOMETRY) {
-                let _x = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-                let _y = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-                let _w = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-                let _h = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-            }
-        }
-        .XdgToplevel => {
-            if (hdr.opcode == XDG_TOPLEVEL_REQ_DESTROY) {
-                let _r = c.objects.remove(hdr.object_id)
-                send_delete_id(mut c, hdr.object_id)
-            } else if (hdr.opcode == XDG_TOPLEVEL_REQ_SET_TITLE) {
-                let title = decode_string(payload, mut pos, limit) catch { _ => { return } }
-                if (find_surface_by_toplevel(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
-                    c.surfaces[sidx].title = title
-                }
-            } else if (hdr.opcode == XDG_TOPLEVEL_REQ_SET_APP_ID) {
-                let app_id = decode_string(payload, mut pos, limit) catch { _ => { return } }
-                if (find_surface_by_toplevel(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
-                    c.surfaces[sidx].app_id = app_id
-                }
-            } else if (hdr.opcode == XDG_TOPLEVEL_REQ_SET_MAX_SIZE) {
-                let w = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-                let h = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-                if (find_surface_by_toplevel(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
-                    c.surfaces[sidx].max_w = w
-                    c.surfaces[sidx].max_h = h
-                }
-            } else if (hdr.opcode == XDG_TOPLEVEL_REQ_SET_MIN_SIZE) {
-                let w = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-                let h = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-                if (find_surface_by_toplevel(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
-                    c.surfaces[sidx].min_w = w
-                    c.surfaces[sidx].min_h = h
-                }
-            }
-        }
-        .Seat => {
-            if (hdr.opcode == WL_SEAT_REQ_GET_POINTER) {
-                let pid = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                c.objects.insert(pid, ObjectKind.Pointer)
-                c.pointer_id = pid
-                c.pointer_entered = 0
-                sync_focus(mut c, mut next_serial)
-            } else if (hdr.opcode == WL_SEAT_REQ_GET_KEYBOARD) {
-                let kid = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                c.objects.insert(kid, ObjectKind.Keyboard)
-                c.keyboard_id = kid
-                if (c.fd >= 0) {
-                    // An unsent keymap keeps its earlier place in the stream.
-                    if (c.pending_keymap_kid == 0) {
-                        c.keymap_at = c.tx_buf.len()
-                    }
-                    c.pending_keymap_kid = kid
-                } else {
-                    send_keyboard_keymap_and_repeat(mut c, kid)
-                }
-                c.keyboard_entered = 0
-                sync_focus(mut c, mut next_serial)
-            } else if (hdr.opcode == WL_SEAT_REQ_GET_TOUCH) {
-                let tid = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                c.objects.insert(tid, ObjectKind.Touch)
-                c.touch_id = tid
-            } else if (hdr.opcode == 3) {
-                // wl_seat.release
-                destroy_object(mut c, hdr.object_id)
-            }
-        }
-        .Region => {
-            // wl_region.destroy; add and subtract need no state here.
-            if (hdr.opcode == 0) {
-                destroy_object(mut c, hdr.object_id)
-            }
-        }
-        .Output => {
-            // wl_output.release
-            if (hdr.opcode == 0) {
-                destroy_object(mut c, hdr.object_id)
-            }
-        }
-        .Pointer => {
-            // wl_pointer.release (opcode 0 is set_cursor)
-            if (hdr.opcode == 1) {
-                if (c.pointer_id == hdr.object_id) {
-                    c.pointer_id = 0
-                    c.pointer_entered = 0
-                }
-                destroy_object(mut c, hdr.object_id)
-            }
-        }
-        .Keyboard => {
-            // wl_keyboard.release
-            if (hdr.opcode == 0) {
-                if (c.keyboard_id == hdr.object_id) {
-                    c.keyboard_id = 0
-                    c.keyboard_entered = 0
-                }
-                if (c.pending_keymap_kid == hdr.object_id) {
-                    c.pending_keymap_kid = 0
-                    c.keymap_at = 0
-                }
-                destroy_object(mut c, hdr.object_id)
-            }
-        }
-        .Touch => {
-            // wl_touch.release
-            if (hdr.opcode == 0) {
-                if (c.touch_id == hdr.object_id) {
-                    c.touch_id = 0
-                }
-                destroy_object(mut c, hdr.object_id)
-            }
-        }
-        .Subcompositor => {
-            if (hdr.opcode == WL_SUBCOMPOSITOR_REQ_DESTROY) {
-                let _r = c.objects.remove(hdr.object_id)
-                send_delete_id(mut c, hdr.object_id)
-            } else if (hdr.opcode == WL_SUBCOMPOSITOR_REQ_GET_SUBSURFACE) {
-                let sub_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let _surf_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let _parent_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                c.objects.insert(sub_id, ObjectKind.Subsurface)
-            }
-        }
-        .Subsurface => {
-            if (hdr.opcode == WL_SUBSURFACE_REQ_DESTROY) {
-                let _r = c.objects.remove(hdr.object_id)
-                send_delete_id(mut c, hdr.object_id)
-            }
-        }
-        .DataDeviceManager => {
-            if (hdr.opcode == WL_DATA_DEVICE_MANAGER_REQ_CREATE_DATA_SOURCE) {
-                let src_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                c.objects.insert(src_id, ObjectKind.DataSource)
-            } else if (hdr.opcode == WL_DATA_DEVICE_MANAGER_REQ_GET_DATA_DEVICE) {
-                let dev_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let _seat_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                c.objects.insert(dev_id, ObjectKind.DataDevice)
-            }
-        }
-        .DataSource => {
-            if (hdr.opcode == WL_DATA_SOURCE_REQ_OFFER) {
-                let _mime = decode_string(payload, mut pos, limit) catch { _ => { return } }
-            } else if (hdr.opcode == WL_DATA_SOURCE_REQ_DESTROY) {
-                let _r = c.objects.remove(hdr.object_id)
-                send_delete_id(mut c, hdr.object_id)
-            } else if (hdr.opcode == WL_DATA_SOURCE_REQ_SET_ACTIONS) {
-                let _actions = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-            }
-        }
-        .DataDevice => {
-            if (hdr.opcode == WL_DATA_DEVICE_REQ_START_DRAG) {
-                let _source_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let _origin_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let _icon_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let _serial = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-            } else if (hdr.opcode == WL_DATA_DEVICE_REQ_SET_SELECTION) {
-                let source_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let _serial = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                if (!clipboard_allowed && source_id != 0) {
-                    send_data_source_cancelled(mut c, source_id)
-                }
-            } else if (hdr.opcode == WL_DATA_DEVICE_REQ_RELEASE) {
-                let _r = c.objects.remove(hdr.object_id)
-                send_delete_id(mut c, hdr.object_id)
-            }
-        }
-        .Viewporter => {
-            if (hdr.opcode == WP_VIEWPORTER_REQ_DESTROY) {
-                let _r = c.objects.remove(hdr.object_id)
-                send_delete_id(mut c, hdr.object_id)
-            } else if (hdr.opcode == WP_VIEWPORTER_REQ_GET_VIEWPORT) {
-                let vp_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let surf_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                c.objects.insert(vp_id, ObjectKind.Viewport)
-                if (find_surface_idx(c.surfaces.view_of(), surf_id) is .Some(sidx)) {
-                    c.surfaces[sidx].viewport_id = vp_id
-                }
-            }
-        }
-        .Viewport => {
-            if (hdr.opcode == WP_VIEWPORT_REQ_DESTROY) {
-                if (find_surface_by_viewport(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
-                    c.surfaces[sidx].viewport_id = 0
-                    c.surfaces[sidx].viewport_w = -1
-                    c.surfaces[sidx].viewport_h = -1
-                }
-                let _r = c.objects.remove(hdr.object_id)
-                send_delete_id(mut c, hdr.object_id)
-            } else if (hdr.opcode == WP_VIEWPORT_REQ_SET_SOURCE) {
-                let _x = decode_fixed(payload, mut pos, limit) catch { _ => { return } }
-                let _y = decode_fixed(payload, mut pos, limit) catch { _ => { return } }
-                let _w = decode_fixed(payload, mut pos, limit) catch { _ => { return } }
-                let _h = decode_fixed(payload, mut pos, limit) catch { _ => { return } }
-            } else if (hdr.opcode == WP_VIEWPORT_REQ_SET_DESTINATION) {
-                let w = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-                let h = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-                if (!validate_viewport_dest(w, h)) {
-                    send_display_error(mut c, hdr.object_id, 0, "invalid viewport destination")
-                    return
-                }
-                if (find_surface_by_viewport(c.surfaces.view_of(), hdr.object_id) is .Some(sidx)) {
-                    c.surfaces[sidx].viewport_w = w
-                    c.surfaces[sidx].viewport_h = h
-                }
-            }
-        }
-        .Dmabuf => {
-            if (hdr.opcode == ZWP_LINUX_DMABUF_REQ_DESTROY) {
-                let _r = c.objects.remove(hdr.object_id)
-                send_delete_id(mut c, hdr.object_id)
-            } else if (hdr.opcode == ZWP_LINUX_DMABUF_REQ_CREATE_PARAMS) {
-                let params_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                c.objects.insert(params_id, ObjectKind.DmabufParams)
-                c.dmabuf_params.push(DmabufParamsState {
-                    id: params_id
-                    fd: -1
-                    offset: 0
-                    stride: 0
-                    mod_hi: 0
-                    mod_lo: 0
-                    has_plane0: false
-                    used: false
-                })
-            }
-        }
-        .DmabufParams => {
-            if (hdr.opcode == ZWP_LINUX_BUFFER_PARAMS_REQ_DESTROY) {
-                if (find_dmabuf_params_idx(c.dmabuf_params.view_of(), hdr.object_id) is .Some(pidx)) {
-                    if (c.dmabuf_params[pidx].fd >= 0) {
-                        c.closed_fds.push(c.dmabuf_params[pidx].fd)
-                    }
-                }
-                remove_dmabuf_params(mut c.dmabuf_params, hdr.object_id)
-                let _r = c.objects.remove(hdr.object_id)
-                send_delete_id(mut c, hdr.object_id)
-            } else if (hdr.opcode == ZWP_LINUX_BUFFER_PARAMS_REQ_ADD) {
-                let plane_idx = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let offset = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let stride = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let mod_hi = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let mod_lo = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let plane_fd = pop_rx_fd(mut c)
-                if (plane_idx == 0) {
-                    if (find_dmabuf_params_idx(c.dmabuf_params.view_of(), hdr.object_id) is .Some(pidx)) {
-                        if (!c.dmabuf_params[pidx].used && !c.dmabuf_params[pidx].has_plane0) {
-                            c.dmabuf_params[pidx].fd = plane_fd
-                            c.dmabuf_params[pidx].offset = offset
-                            c.dmabuf_params[pidx].stride = stride
-                            c.dmabuf_params[pidx].mod_hi = mod_hi
-                            c.dmabuf_params[pidx].mod_lo = mod_lo
-                            c.dmabuf_params[pidx].has_plane0 = true
-                        } else if (plane_fd >= 0) {
-                            c.closed_fds.push(plane_fd)
-                        }
-                    } else if (plane_fd >= 0) {
-                        c.closed_fds.push(plane_fd)
-                    }
-                } else if (plane_fd >= 0) {
-                    c.closed_fds.push(plane_fd)
-                }
-            } else if (hdr.opcode == ZWP_LINUX_BUFFER_PARAMS_REQ_CREATE) {
-                let width = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-                let height = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-                let format = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let flags = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let .Some(pidx) = find_dmabuf_params_idx(c.dmabuf_params.view_of(), hdr.object_id) else {
-                    send_dmabuf_params_failed(mut c, hdr.object_id)
-                    return
-                }
-                let p = c.dmabuf_params[pidx]
-                if (p.used || flags != 0 || !p.has_plane0 || !validate_dmabuf_params(width, height, format, p.offset, p.stride, p.mod_hi, p.mod_lo)) {
-                    if (p.fd >= 0) {
-                        c.closed_fds.push(p.fd)
-                    }
-                    c.dmabuf_params[pidx].fd = -1
-                    c.dmabuf_params[pidx].has_plane0 = false
-                    c.dmabuf_params[pidx].used = true
-                    send_dmabuf_params_failed(mut c, hdr.object_id)
-                    return
-                }
-                if (c.next_server_id == 0xFFFFFFFF) {
-                    if (p.fd >= 0) {
-                        c.closed_fds.push(p.fd)
-                    }
-                    c.dmabuf_params[pidx].fd = -1
-                    c.dmabuf_params[pidx].has_plane0 = false
-                    c.dmabuf_params[pidx].used = true
-                    send_dmabuf_params_failed(mut c, hdr.object_id)
-                    return
-                }
-                let buf_id = c.next_server_id
-                c.next_server_id += 1
-                c.dmabuf_params[pidx].fd = -1
-                c.dmabuf_params[pidx].has_plane0 = false
-                c.dmabuf_params[pidx].used = true
-                c.objects.insert(buf_id, ObjectKind.Buffer)
-                c.buffers.push(ShmBufferState {
-                    id: buf_id
-                    pool_serial: 0
-                    offset: p.offset
-                    width: width.to_u32()
-                    height: height.to_u32()
-                    stride: p.stride
-                    format: format
-                    is_dmabuf: true
-                    dmabuf_fd: p.fd
-                })
-                send_dmabuf_params_created(mut c, hdr.object_id, buf_id)
-            } else if (hdr.opcode == ZWP_LINUX_BUFFER_PARAMS_REQ_CREATE_IMMED) {
-                let buf_id = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let width = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-                let height = decode_i32(payload, mut pos, limit) catch { _ => { return } }
-                let format = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let flags = decode_u32(payload, mut pos, limit) catch { _ => { return } }
-                let .Some(pidx) = find_dmabuf_params_idx(c.dmabuf_params.view_of(), hdr.object_id) else {
-                    send_display_error(mut c, hdr.object_id, 0, "unknown dmabuf params")
-                    return
-                }
-                let p = c.dmabuf_params[pidx]
-                if (p.used || flags != 0 || !p.has_plane0 || !validate_dmabuf_params(width, height, format, p.offset, p.stride, p.mod_hi, p.mod_lo)) {
-                    if (p.fd >= 0) {
-                        c.closed_fds.push(p.fd)
-                    }
-                    c.dmabuf_params[pidx].fd = -1
-                    c.dmabuf_params[pidx].has_plane0 = false
-                    c.dmabuf_params[pidx].used = true
-                    send_display_error(mut c, hdr.object_id, 2, "invalid dmabuf params")
-                    return
-                }
-                c.dmabuf_params[pidx].fd = -1
-                c.dmabuf_params[pidx].has_plane0 = false
-                c.dmabuf_params[pidx].used = true
-                c.objects.insert(buf_id, ObjectKind.Buffer)
-                c.buffers.push(ShmBufferState {
-                    id: buf_id
-                    pool_serial: 0
-                    offset: p.offset
-                    width: width.to_u32()
-                    height: height.to_u32()
-                    stride: p.stride
-                    format: format
-                    is_dmabuf: true
-                    dmabuf_fd: p.fd
-                })
-            }
-        }
-        _ => {}
+        .Display => dispatch_display(mut c, mut next_serial, hdr, payload)
+        .Registry => dispatch_registry(mut c, mut next_serial, out_w, out_h, hdr, payload)
+        .Compositor => dispatch_compositor(mut c, hdr, payload)
+        .Shm => dispatch_shm(mut c, hdr, payload)
+        .ShmPool => dispatch_shm_pool(mut c, hdr, payload)
+        .Buffer => dispatch_buffer(mut c, hdr)
+        .Surface => dispatch_surface(mut c, mut next_serial, hdr, payload)
+        .XdgWmBase => dispatch_xdg_wm_base(mut c, mut next_serial, hdr, payload)
+        .XdgSurface => dispatch_xdg_surface(mut c, mut next_serial, hdr, payload)
+        .XdgToplevel => dispatch_xdg_toplevel(mut c, hdr, payload)
+        .Seat => dispatch_seat(mut c, mut next_serial, hdr, payload)
+        .Region => dispatch_region(mut c, hdr)
+        .Output => dispatch_output(mut c, hdr)
+        .Pointer => dispatch_pointer(mut c, hdr)
+        .Keyboard => dispatch_keyboard(mut c, hdr)
+        .Touch => dispatch_touch(mut c, hdr)
+        .Subcompositor => dispatch_subcompositor(mut c, hdr, payload)
+        .Subsurface => dispatch_subsurface(mut c, hdr)
+        .DataDeviceManager => dispatch_data_device_manager(mut c, hdr, payload)
+        .DataSource => dispatch_data_source(mut c, hdr, payload)
+        .DataDevice => dispatch_data_device(mut c, clipboard_allowed, hdr, payload)
+        .Viewporter => dispatch_viewporter(mut c, hdr, payload)
+        .Viewport => dispatch_viewport(mut c, hdr, payload)
+        .Dmabuf => dispatch_dmabuf(mut c, hdr, payload)
+        .DmabufParams => dispatch_dmabuf_params(mut c, hdr, payload)
     }
 }
 
 pub fn WaylandServer.set_clipboard_allowed(mut s: WaylandServer, allowed: bool) {
     s.clipboard_allowed = allowed
-}
-
-pub fn WaylandServer.accept_client(mut s: WaylandServer) -> u32 {
-    let cid = s.next_client_id
-    s.next_client_id += 1
-    s.clients.push(new_server_client(cid))
-    cid
 }
 
 // Dispatches every complete message in `rx_buf`, shifting the leftover once.
@@ -1487,13 +1605,6 @@ priv fn dispatch_rx(
     rx.consume(pos)
     c.rx_buf = rx
     processed
-}
-
-// Forgets commits whose fd is queued for close: nothing here reads them, and a
-// later flush would leave them naming a closed (or reused) fd.
-priv fn drop_closed_commits(mut c: ServerClient) {
-    let closing = c.closed_fds.clone()
-    c.committed_bufs.retain { b => !closing.contains(b.fd) }
 }
 
 priv fn collect_commits(mut c: ServerClient, mut total: u64) {
@@ -1535,45 +1646,6 @@ pub fn WaylandServer.tick_keepalive(mut s: WaylandServer, now_ms: u64) needs { d
             flush_client_live(mut s.clients[i])
         }
     }
-}
-
-pub fn WaylandServer.drop_client(mut s: WaylandServer, client_id: u32) needs { droid_sys.Sys } {
-    for i in 0..s.clients.len() {
-        if (s.clients[i].id == client_id) {
-            close_client_fds(s.clients[i])
-        }
-    }
-    s.clients.retain { c => c.id != client_id }
-    if (s.live_owner == client_id) {
-        s.clear_primary_frame()
-    }
-}
-
-pub fn WaylandServer.process_client_bytes(mut s: WaylandServer, client_id: u32, data: [u8]) -> u32 {
-    for i in 0..s.clients.len() {
-        if (s.clients[i].id == client_id && !s.clients[i].closed) {
-            push_bytes(mut s.clients[i].rx_buf, data)
-            let handled = dispatch_rx(mut s.clients[i], mut s.next_serial, s.clipboard_allowed, s.width, s.height)
-            drop_closed_commits(mut s.clients[i])
-            collect_commits(mut s.clients[i], mut s.commit_seq)
-            return handled
-        }
-    }
-    0
-}
-
-pub fn WaylandServer.drain_client_out(mut s: WaylandServer, client_id: u32) -> Vec<u8> {
-    for i in 0..s.clients.len() {
-        if (s.clients[i].id == client_id) {
-            s.clients[i].keymap_at = 0
-            return std.mem.take(mut s.clients[i].tx_buf)
-        }
-    }
-    []
-}
-
-pub fn WaylandServer.surfaces(s: view WaylandServer) -> Vec<SurfaceFrame> {
-    s.live_surfaces.clone()
 }
 
 pub fn WaylandServer.surface_count(s: view WaylandServer) -> u64 {
@@ -1746,72 +1818,6 @@ pub fn WaylandServer.send_touch(
     }
 }
 
-pub fn WaylandServer.send_pointer(
-    mut s: WaylandServer,
-    client_id: u32,
-    surface_id: u32,
-    action: PointerAction,
-    x: i32,
-    y: i32,
-    button: u32,
-    time_ms: u32
-) {
-    for i in 0..s.clients.len() {
-        if (s.clients[i].id == client_id && s.clients[i].pointer_id != 0 && !s.clients[i].closed) {
-            let pid = s.clients[i].pointer_id
-            let xf = fixed_from_i32(x)
-            let yf = fixed_from_i32(y)
-            let ser = next_serial_val(mut s)
-            match (action) {
-                .Move => {
-                    let body = std.bytes.Bytes.with_capacity(12)
-                    encode_u32(mut body, time_ms)
-                    encode_fixed(mut body, xf)
-                    encode_fixed(mut body, yf)
-                    let bv = std.bytes.Bytes.into_vec(move body)
-                    let _ok = try {
-                        let pkt = finish_message(pid, WL_POINTER_EVT_MOTION, bv.view_of())?
-                        emit_raw(mut s.clients[i], pkt.view_of())
-                        true
-                    } catch { _ => false }
-                }
-                .Down => {
-                    let body = std.bytes.Bytes.with_capacity(16)
-                    encode_u32(mut body, ser)
-                    encode_u32(mut body, time_ms)
-                    encode_u32(mut body, button)
-                    encode_u32(mut body, 1)
-                    let bv = std.bytes.Bytes.into_vec(move body)
-                    let _ok = try {
-                        let pkt = finish_message(pid, WL_POINTER_EVT_BUTTON, bv.view_of())?
-                        emit_raw(mut s.clients[i], pkt.view_of())
-                        true
-                    } catch { _ => false }
-                }
-                .Up => {
-                    let body = std.bytes.Bytes.with_capacity(16)
-                    encode_u32(mut body, ser)
-                    encode_u32(mut body, time_ms)
-                    encode_u32(mut body, button)
-                    encode_u32(mut body, 0)
-                    let bv = std.bytes.Bytes.into_vec(move body)
-                    let _ok = try {
-                        let pkt = finish_message(pid, WL_POINTER_EVT_BUTTON, bv.view_of())?
-                        emit_raw(mut s.clients[i], pkt.view_of())
-                        true
-                    } catch { _ => false }
-                }
-                .Axis => {
-                    let _ = surface_id
-                }
-            }
-            let frame_pkt = build_empty_message(pid, WL_POINTER_EVT_FRAME)
-            emit_raw(mut s.clients[i], frame_pkt.view_of())
-            break
-        }
-    }
-}
-
 pub fn WaylandServer.send_key(
     mut s: WaylandServer,
     client_id: u32,
@@ -1835,21 +1841,6 @@ pub fn WaylandServer.send_key(
                 emit_raw(mut s.clients[i], pkt.view_of())
                 true
             } catch { _ => false }
-            break
-        }
-    }
-}
-
-pub fn WaylandServer.send_close(mut s: WaylandServer, client_id: u32, surface_id: u32) {
-    for i in 0..s.clients.len() {
-        if (s.clients[i].id == client_id && !s.clients[i].closed) {
-            if (find_surface_idx(s.clients[i].surfaces.view_of(), surface_id) is .Some(sidx)) {
-                let tl_id = s.clients[i].surfaces[sidx].toplevel_id
-                if (tl_id != 0) {
-                    let pkt = build_empty_message(tl_id, XDG_TOPLEVEL_EVT_CLOSE)
-                    emit_raw(mut s.clients[i], pkt.view_of())
-                }
-            }
             break
         }
     }
@@ -1920,16 +1911,7 @@ priv fn send_keyboard_keymap_live(mut c: ServerClient, kid: u32) needs { droid_s
         c.closed = true
         return
     }
-    // wl_keyboard.repeat_info (opcode 5): rate=25, delay=400
-    let rbody = std.bytes.Bytes.with_capacity(8)
-    encode_i32(mut rbody, 25)
-    encode_i32(mut rbody, 400)
-    let rv = std.bytes.Bytes.into_vec(move rbody)
-    let _ok2 = try {
-        let pkt = finish_message(kid, WL_KEYBOARD_EVT_REPEAT_INFO, rv.view_of())?
-        emit_raw(mut c, pkt.view_of())
-        true
-    } catch { _ => false }
+    send_keyboard_repeat_info(mut c, kid)
 }
 
 priv fn flush_pending_tx_live(mut c: ServerClient) needs { droid_sys.Sys } {
@@ -2053,14 +2035,7 @@ pub fn WaylandServer.bind(sock_path: str) -> WaylandServer needs { droid_sys.Sys
     s
 }
 
-pub fn WaylandServer.poll_once(
-    mut s: WaylandServer,
-    timeout_ms: i32
-) -> u32 needs { droid_sys.Sys, std.sys.Stdio } fails { WireError } {
-    if (s.listen_fd < 0) {
-        fail .Protocol("server listen socket closed")
-    }
-    let handled: u32 = 0
+priv fn accept_pending_clients(mut s: WaylandServer) needs { droid_sys.Sys } {
     // Accept any pending clients non-blocking.
     while (true) {
         // A failed accept (e.g. EMFILE) must not starve the connected clients.
@@ -2075,49 +2050,56 @@ pub fn WaylandServer.poll_once(
         s.next_client_id += 1
         s.clients.push(new_server_client_fd(cid, cfd))
     }
+}
 
-    // Read, dispatch, commit frames, and flush each live client.
-    for i in 0..s.clients.len() {
-        if (s.clients[i].fd < 0 || s.clients[i].closed) {
-            continue
-        }
-        let wait_ms = if (i == 0) { timeout_ms } else { 0 }
-        let readable = droid_sys.Sys.poll_readable(s.clients[i].fd, wait_ms) catch {
-            _ => {
-                s.clients[i].closed = true
-                continue
-            }
-        }
-        if (readable) {
-            let msg_opt: Option<droid_sys.RecvMsg> = try {
-                .Some(droid_sys.Sys.recv_fds(s.clients[i].fd, 65536, 32)?)
-            } catch {
-                droid_sys.SysError.Again => .None
-                _ => {
-                    s.clients[i].closed = true
-                    .None
-                }
-            }
-            if (msg_opt is .Some(msg)) {
-                push_bytes(mut s.clients[i].rx_buf, msg.bytes.view_of())
-                for j in 0..msg.fds.len() {
-                    s.clients[i].rx_fds.push(msg.fds[j])
-                }
-            }
-        }
-        if (!s.clients[i].closed) {
-            handled += dispatch_rx(mut s.clients[i], mut s.next_serial, s.clipboard_allowed, s.width, s.height)
-            collect_commits(mut s.clients[i], mut s.commit_seq)
-            commit_client_frames_live(mut s.clients[i], mut s.live_surfaces, mut s.scratch, mut s.live_owner)
-        }
-        if (!s.clients[i].closed) {
-            flush_client_live(mut s.clients[i])
-        }
-        if (s.clients[i].fatal) {
+priv fn poll_client_once(
+    mut s: WaylandServer,
+    i: u64,
+    timeout_ms: i32
+) -> u32 needs { droid_sys.Sys, std.sys.Stdio } {
+    if (s.clients[i].fd < 0 || s.clients[i].closed) {
+        return 0
+    }
+    let wait_ms = if (i == 0) { timeout_ms } else { 0 }
+    let readable = droid_sys.Sys.poll_readable(s.clients[i].fd, wait_ms) catch {
+        _ => {
             s.clients[i].closed = true
+            return 0
         }
     }
+    if (readable) {
+        let msg_opt: Option<droid_sys.RecvMsg> = try {
+            .Some(droid_sys.Sys.recv_fds(s.clients[i].fd, 65536, 32)?)
+        } catch {
+            droid_sys.SysError.Again => .None
+            _ => {
+                s.clients[i].closed = true
+                .None
+            }
+        }
+        if (msg_opt is .Some(msg)) {
+            push_bytes(mut s.clients[i].rx_buf, msg.bytes.view_of())
+            for j in 0..msg.fds.len() {
+                s.clients[i].rx_fds.push(msg.fds[j])
+            }
+        }
+    }
+    let handled: u32 = 0
+    if (!s.clients[i].closed) {
+        handled = dispatch_rx(mut s.clients[i], mut s.next_serial, s.clipboard_allowed, s.width, s.height)
+        collect_commits(mut s.clients[i], mut s.commit_seq)
+        commit_client_frames_live(mut s.clients[i], mut s.live_surfaces, mut s.scratch, mut s.live_owner)
+    }
+    if (!s.clients[i].closed) {
+        flush_client_live(mut s.clients[i])
+    }
+    if (s.clients[i].fatal) {
+        s.clients[i].closed = true
+    }
+    handled
+}
 
+priv fn reap_closed_clients(mut s: WaylandServer) needs { droid_sys.Sys } {
     // Reap closed clients, closing all associated fds.
     let any_closed = false
     for i in 0..s.clients.len() {
@@ -2132,6 +2114,22 @@ pub fn WaylandServer.poll_once(
     if (any_closed) {
         s.clients.retain { c => !c.closed }
     }
+}
+
+pub fn WaylandServer.poll_once(
+    mut s: WaylandServer,
+    timeout_ms: i32
+) -> u32 needs { droid_sys.Sys, std.sys.Stdio } fails { WireError } {
+    if (s.listen_fd < 0) {
+        fail .Protocol("server listen socket closed")
+    }
+    accept_pending_clients(mut s)
+    // Read, dispatch, commit frames, and flush each live client.
+    let handled: u32 = 0
+    for i in 0..s.clients.len() {
+        handled += poll_client_once(mut s, i, timeout_ms)
+    }
+    reap_closed_clients(mut s)
     handled
 }
 

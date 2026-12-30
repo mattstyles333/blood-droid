@@ -5,11 +5,10 @@ namespace droid_driver
 priv const MAX_ENCODE_CHARS: u64 = 1024
 
 @derive(Copy)
+// bandage-ignore-next-line unused-type -- zero-field namespace carrier for static methods
 pub struct Keymap {}
 
-/// Map a printable ASCII byte or control character to its Linux evdev keycode.
-pub fn Keymap.ascii_to_evdev(ch: u8) -> Option<u32> {
-    let lower = if (ch >= 'A' && ch <= 'Z') { ch + 32 } else { ch }
+priv fn ascii_letter_to_evdev(lower: u8) -> Option<u32> {
     if (lower == 'a') { return .Some(30) }
     if (lower == 'b') { return .Some(48) }
     if (lower == 'c') { return .Some(46) }
@@ -36,6 +35,10 @@ pub fn Keymap.ascii_to_evdev(ch: u8) -> Option<u32> {
     if (lower == 'x') { return .Some(45) }
     if (lower == 'y') { return .Some(21) }
     if (lower == 'z') { return .Some(44) }
+    .None
+}
+
+priv fn ascii_digit_or_punct_to_evdev(ch: u8) -> Option<u32> {
     if (ch == '1') { return .Some(2) }
     if (ch == '2') { return .Some(3) }
     if (ch == '3') { return .Some(4) }
@@ -61,6 +64,15 @@ pub fn Keymap.ascii_to_evdev(ch: u8) -> Option<u32> {
     if (ch == '/') { return .Some(53) }
     if (ch == '\\') { return .Some(43) }
     .None
+}
+
+/// Map a printable ASCII byte or control character to its Linux evdev keycode.
+pub fn Keymap.ascii_to_evdev(ch: u8) -> Option<u32> {
+    let lower = if (ch >= 'A' && ch <= 'Z') { ch + 32 } else { ch }
+    if ascii_letter_to_evdev(lower) is .Some(code) {
+        return .Some(code)
+    }
+    ascii_digit_or_punct_to_evdev(ch)
 }
 
 /// Map an ASCII byte to `(evdev keycode, needs Shift)` on a US layout.
@@ -128,8 +140,7 @@ pub fn Keymap.parse_key_name(s: str) -> Option<u32> {
     if (code == 0 || code > 767) { .None } else { .Some(code.to_u32()) }
 }
 
-/// Map a Linux evdev keycode to an Android keycode; 0 (`KEYCODE_UNKNOWN`) if unmapped.
-pub fn Keymap.evdev_to_android_keycode(evdev: u32) -> u32 {
+priv fn evdev_digit_row_to_android(evdev: u32) -> u32 {
     if (evdev == 1) { return 111 }
     if (evdev == 2) { return 8 }
     if (evdev == 3) { return 9 }
@@ -141,6 +152,10 @@ pub fn Keymap.evdev_to_android_keycode(evdev: u32) -> u32 {
     if (evdev == 9) { return 15 }
     if (evdev == 10) { return 16 }
     if (evdev == 11) { return 7 }
+    0
+}
+
+priv fn evdev_symbol_key_to_android(evdev: u32) -> u32 {
     if (evdev == 12) { return 69 }
     if (evdev == 13) { return 70 }
     if (evdev == 14) { return 67 }
@@ -158,6 +173,10 @@ pub fn Keymap.evdev_to_android_keycode(evdev: u32) -> u32 {
     if (evdev == 26) { return 71 }
     if (evdev == 27) { return 72 }
     if (evdev == 28) { return 66 }
+    0
+}
+
+priv fn evdev_letter_to_android(evdev: u32) -> u32 {
     if (evdev == 29) { return 113 }
     if (evdev == 30) { return 29 }
     if (evdev == 31) { return 47 }
@@ -183,20 +202,15 @@ pub fn Keymap.evdev_to_android_keycode(evdev: u32) -> u32 {
     if (evdev == 51) { return 55 }
     if (evdev == 52) { return 56 }
     if (evdev == 53) { return 76 }
+    0
+}
+
+priv fn evdev_nav_key_to_android(evdev: u32) -> u32 {
     if (evdev == 54) { return 60 }
     if (evdev == 56) { return 57 }
     if (evdev == 57) { return 62 }
     if (evdev == 58) { return 115 }
-    if (evdev == 59) { return 131 }
-    if (evdev == 60) { return 132 }
-    if (evdev == 61) { return 133 }
-    if (evdev == 62) { return 134 }
-    if (evdev == 63) { return 135 }
-    if (evdev == 64) { return 136 }
-    if (evdev == 65) { return 137 }
-    if (evdev == 66) { return 138 }
-    if (evdev == 67) { return 139 }
-    if (evdev == 68) { return 140 }
+    if (evdev >= 59 && evdev <= 68) { return evdev + 72 }
     if (evdev == 87) { return 141 }
     if (evdev == 88) { return 142 }
     if (evdev == 97) { return 114 }
@@ -218,4 +232,12 @@ pub fn Keymap.evdev_to_android_keycode(evdev: u32) -> u32 {
     if (evdev == 139) { return 82 }
     if (evdev == 158) { return 4 }
     0
+}
+
+/// Map a Linux evdev keycode to an Android keycode; 0 (`KEYCODE_UNKNOWN`) if unmapped.
+pub fn Keymap.evdev_to_android_keycode(evdev: u32) -> u32 {
+    if (evdev <= 11) { return evdev_digit_row_to_android(evdev) }
+    if (evdev <= 28) { return evdev_symbol_key_to_android(evdev) }
+    if (evdev <= 53) { return evdev_letter_to_android(evdev) }
+    evdev_nav_key_to_android(evdev)
 }

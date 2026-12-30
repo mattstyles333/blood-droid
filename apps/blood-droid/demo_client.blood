@@ -173,55 +173,158 @@ priv fn build_logcat_text(logs: Vec<str>, max_lines: u32) -> str {
     out
 }
 
-priv fn ack(mut br: droid_runtime.BridgeClient, req_id: u64, output: str) needs { droid_sys.Sys } {
-    if (req_id == 0) {
-        return
-    }
-    let _s = try {
-        br.send(.CmdReply { req_id: req_id, ok: true, output: output.clone(), error: "" })?
+priv fn send_quiet(mut br: droid_runtime.BridgeClient, msg: droid_runtime.BridgeMsg) -> bool needs { droid_sys.Sys } {
+    try {
+        br.send(msg)?
         true
     } catch { _ => false }
 }
 
-pub fn run_demo_client(run_dir: str, width: u32, height: u32) -> u8 needs { droid_sys.Sys, std.sys.Stdio } {
-    if (width < 64 || width > 4096 || height < 64 || height > 4096) {
-        let _ = std.sys.Stdio.eprintln("demo-client: display dimensions must be in 64..=4096, got ${width}x${height}")
-        return 1
+priv fn ack(mut br: droid_runtime.BridgeClient, req_id: u64, output: str) needs { droid_sys.Sys } {
+    if (req_id == 0) {
+        return
     }
-    let wl_path = "${run_dir}/wayland-0"
-    let br_path = "${run_dir}/bridge.sock"
+    let _sent = send_quiet(mut br, .CmdReply { req_id: req_id, ok: true, output: output.clone(), error: "" })
+}
 
-    let wl = try {
-        droid_wayland.WaylandClient.connect(wl_path, "com.blood.demo", "blood-droid demo", width, height)?
+priv fn demo_dims_ok(width: u32, height: u32) -> bool {
+    width >= 64 && width <= 4096 && height >= 64 && height <= 4096
+}
+
+priv fn connect_demo_wayland(wl_path: str, width: u32, height: u32) -> Option<droid_wayland.WaylandClient> needs { droid_sys.Sys, std.sys.Stdio } {
+    try {
+        .Some(droid_wayland.WaylandClient.connect(wl_path, "com.blood.demo", "blood-droid demo", width, height)?)
     } catch {
         _ => {
             let _ = std.sys.Stdio.eprintln("demo-client: failed to connect to ${wl_path}")
-            return 1
+            .None
         }
     }
+}
 
-    let br = try {
-        droid_runtime.BridgeClient.connect(br_path)?
+priv fn connect_demo_bridge(br_path: str) -> Option<droid_runtime.BridgeClient> needs { droid_sys.Sys, std.sys.Stdio } {
+    try {
+        .Some(droid_runtime.BridgeClient.connect(br_path)?)
     } catch {
         _ => {
             let _ = std.sys.Stdio.eprintln("demo-client: failed to connect to ${br_path}")
-            droid_wayland.WaylandClient.close(move wl)
-            return 1
+            .None
         }
     }
+}
 
-    let st = DemoState.new(width, height)
-
-    // Commit initial frame immediately so daemon has a non-blank surface ready.
-    let init_rgba = render_demo_frame(st)
-    let _c0 = try {
-        wl.commit_rgba(init_rgba.view_of())?
-    } catch {
-        _ => 0
+priv fn handle_demo_event(ev: droid_wayland.InputEvent, mut st: DemoState) {
+    match (ev) {
+        .Touch { action, id, x, y } => {
+            let _ = id
+            match (action) {
+                .Down => {
+                    st.tap_count += 1
+                    st.last_tap_x = x
+                    st.last_tap_y = y
+                    st.has_tap = true
+                    st.log("I/Input: touch down (${x}, ${y}) count=${st.tap_count}")
+                    st.dirty = true
+                }
+                .Motion => {
+                    st.last_tap_x = x
+                    st.last_tap_y = y
+                    st.has_tap = true
+                    st.dirty = true
+                }
+                .Up => {
+                    st.log("I/Input: touch up (${x}, ${y})")
+                }
+                .Cancel => {}
+            }
+        }
+        .Key { keycode, pressed } => {
+            if (pressed) {
+                st.key_count += 1
+                st.last_key = keycode
+                st.log("I/Input: key press code=${keycode} total=${st.key_count}")
+                st.dirty = true
+            }
+        }
+        .Pointer { .. } => {}
     }
-    st.dirty = false
+}
 
-    // Main event loop
+priv fn handle_demo_wl_events(evts: [droid_wayland.InputEvent], mut st: DemoState) {
+    for i in 0..evts.len() {
+        handle_demo_event(evts[i], mut st)
+    }
+}
+
+priv fn handle_demo_bridge_msg(msg: droid_runtime.BridgeMsg, mut br: droid_runtime.BridgeClient, mut st: DemoState) needs { droid_sys.Sys } {
+    match (msg) {
+        .InstallApk { req_id, path, replace } => {
+            let _ = replace
+            st.installed_count += 1
+            st.log("I/PackageManager: installed ${path}")
+            let _sent = send_quiet(mut br, .InstallReply { req_id: req_id, ok: true, package_id: "com.blood.demo", error: "" })
+        }
+        .LaunchIntent { req_id, package_id, activity, uri } => {
+            let _ = uri
+            st.active_pkg = package_id.clone()
+            st.active_activity = activity.clone()
+            st.log("I/ActivityManager: launched ${package_id}/${activity}")
+            st.dirty = true
+            ack(mut br, req_id, "")
+        }
+        .ForceStop { req_id, package_id } => {
+            st.log("I/ActivityManager: force-stopped ${package_id}")
+            if (st.active_pkg == package_id) {
+                st.active_pkg = "com.blood.launcher"
+                st.active_activity = ".Home"
+            }
+            st.dirty = true
+            ack(mut br, req_id, "")
+        }
+        .LogcatReq { req_id, lines, .. } => {
+            let text = build_logcat_text(st.logs, lines)
+            let _sent = send_quiet(mut br, .LogcatReply { req_id: req_id, text: text })
+        }
+        .Ping(seq) => {
+            let _sent = send_quiet(mut br, .Pong(seq))
+        }
+        .InputEvent { req_id, .. } => ack(mut br, req_id, "")
+        .UninstallPkg { req_id, package_id } => {
+            st.log("I/PackageManager: uninstalled ${package_id}")
+            ack(mut br, req_id, "Success")
+        }
+        .ClearData { req_id, package_id } => {
+            st.log("I/PackageManager: cleared ${package_id}")
+            ack(mut br, req_id, "Success")
+        }
+        .ShellExec { req_id, command, .. } => ack(mut br, req_id, "demo-client: ${command}")
+        .UiDump { req_id } => ack(mut br, req_id, "<hierarchy rotation=\"0\"/>")
+        .AppsReq { req_id } => {
+            let apps: Vec<droid_runtime.AndroidApp> = []
+            apps.push(droid_runtime.AndroidApp { package_id: "com.blood.demo", label: "blood-droid demo", activity: ".MainActivity" })
+            let _sent = send_quiet(mut br, .AppList(move apps))
+            ack(mut br, req_id, "")
+        }
+        .ClipboardSync { req_id, .. } => ack(mut br, req_id, "")
+        .PolicySync { .. } => {
+            let _sent = send_quiet(mut br, .PolicyApplied { ok: true, error: "" })
+        }
+        .CaptureReq { req_id, .. } => {
+            let _sent = send_quiet(mut br, .CaptureReply { req_id: req_id, ok: false, error: "demo-client uses wayland" })
+        }
+        _ => {}
+    }
+}
+
+priv fn draw_and_commit_demo_frame(mut wl: droid_wayland.WaylandClient, st: DemoState) -> bool needs { droid_sys.Sys } {
+    let rgba = render_demo_frame(st)
+    try {
+        let _seq = wl.commit_rgba(rgba.view_of())?
+        true
+    } catch { _ => false }
+}
+
+priv fn run_demo_event_loop(mut wl: droid_wayland.WaylandClient, mut br: droid_runtime.BridgeClient, mut st: DemoState) needs { droid_sys.Sys } {
     let running = true
     while (running) {
         let wl_evts = try {
@@ -232,42 +335,7 @@ pub fn run_demo_client(run_dir: str, width: u32, height: u32) -> u8 needs { droi
                 []
             }
         }
-        for i in 0..wl_evts.len() {
-            match (wl_evts[i]) {
-                .Touch { action, id, x, y } => {
-                    let _ = id
-                    match (action) {
-                        .Down => {
-                            st.tap_count += 1
-                            st.last_tap_x = x
-                            st.last_tap_y = y
-                            st.has_tap = true
-                            st.log("I/Input: touch down (${x}, ${y}) count=${st.tap_count}")
-                            st.dirty = true
-                        }
-                        .Motion => {
-                            st.last_tap_x = x
-                            st.last_tap_y = y
-                            st.has_tap = true
-                            st.dirty = true
-                        }
-                        .Up => {
-                            st.log("I/Input: touch up (${x}, ${y})")
-                        }
-                        .Cancel => {}
-                    }
-                }
-                .Key { keycode, pressed } => {
-                    if (pressed) {
-                        st.key_count += 1
-                        st.last_key = keycode
-                        st.log("I/Input: key press code=${keycode} total=${st.key_count}")
-                        st.dirty = true
-                    }
-                }
-                .Pointer { .. } => {}
-            }
-        }
+        handle_demo_wl_events(wl_evts.view_of(), mut st)
 
         let br_opt = try {
             br.recv(5)?
@@ -278,97 +346,42 @@ pub fn run_demo_client(run_dir: str, width: u32, height: u32) -> u8 needs { droi
             }
         }
         if (br_opt is .Some(msg)) {
-            match (msg) {
-                .InstallApk { req_id, path, replace } => {
-                    let _ = replace
-                    st.installed_count += 1
-                    st.log("I/PackageManager: installed ${path}")
-                    let _s = try {
-                        br.send(.InstallReply { req_id: req_id, ok: true, package_id: "com.blood.demo", error: "" })?
-                        true
-                    } catch { _ => false }
-                }
-                .LaunchIntent { req_id, package_id, activity, uri } => {
-                    let _ = uri
-                    st.active_pkg = package_id.clone()
-                    st.active_activity = activity.clone()
-                    st.log("I/ActivityManager: launched ${package_id}/${activity}")
-                    st.dirty = true
-                    ack(mut br, req_id, "")
-                }
-                .ForceStop { req_id, package_id } => {
-                    st.log("I/ActivityManager: force-stopped ${package_id}")
-                    if (st.active_pkg == package_id) {
-                        st.active_pkg = "com.blood.launcher"
-                        st.active_activity = ".Home"
-                    }
-                    st.dirty = true
-                    ack(mut br, req_id, "")
-                }
-                .LogcatReq { req_id, lines, .. } => {
-                    let text = build_logcat_text(st.logs, lines)
-                    let _s = try {
-                        br.send(.LogcatReply { req_id: req_id, text: text })?
-                        true
-                    } catch { _ => false }
-                }
-                .Ping(seq) => {
-                    let _s = try {
-                        br.send(.Pong(seq))?
-                        true
-                    } catch { _ => false }
-                }
-                .InputEvent { req_id, .. } => ack(mut br, req_id, "")
-                .UninstallPkg { req_id, package_id } => {
-                    st.log("I/PackageManager: uninstalled ${package_id}")
-                    ack(mut br, req_id, "Success")
-                }
-                .ClearData { req_id, package_id } => {
-                    st.log("I/PackageManager: cleared ${package_id}")
-                    ack(mut br, req_id, "Success")
-                }
-                .ShellExec { req_id, command, .. } => ack(mut br, req_id, "demo-client: ${command}")
-                .UiDump { req_id } => ack(mut br, req_id, "<hierarchy rotation=\"0\"/>")
-                .AppsReq { req_id } => {
-                    let apps: Vec<droid_runtime.AndroidApp> = []
-                    apps.push(droid_runtime.AndroidApp { package_id: "com.blood.demo", label: "blood-droid demo", activity: ".MainActivity" })
-                    let _s = try {
-                        br.send(.AppList(move apps))?
-                        true
-                    } catch { _ => false }
-                    ack(mut br, req_id, "")
-                }
-                .ClipboardSync { req_id, .. } => ack(mut br, req_id, "")
-                .PolicySync { .. } => {
-                    let _s = try {
-                        br.send(.PolicyApplied { ok: true, error: "" })?
-                        true
-                    } catch { _ => false }
-                }
-                .CaptureReq { req_id, .. } => {
-                    let _s = try {
-                        br.send(.CaptureReply { req_id: req_id, ok: false, error: "demo-client uses wayland" })?
-                        true
-                    } catch { _ => false }
-                }
-                _ => {}
-            }
+            handle_demo_bridge_msg(msg, mut br, mut st)
         }
 
         if (st.dirty && running) {
-            let rgba = render_demo_frame(st)
-            let _ok = try {
-                let _seq = wl.commit_rgba(rgba.view_of())?
-                true
-            } catch {
-                _ => {
-                    running = false
-                    false
-                }
+            let ok = draw_and_commit_demo_frame(mut wl, st)
+            if (!ok) {
+                running = false
             }
             st.dirty = false
         }
     }
+}
+
+pub fn run_demo_client(run_dir: str, width: u32, height: u32) -> u8 needs { droid_sys.Sys, std.sys.Stdio } {
+    if (!demo_dims_ok(width, height)) {
+        let _ = std.sys.Stdio.eprintln("demo-client: display dimensions must be in 64..=4096, got ${width}x${height}")
+        return 1
+    }
+    let wl_path = "${run_dir}/wayland-0"
+    let br_path = "${run_dir}/bridge.sock"
+
+    let .Some(wl) = connect_demo_wayland(wl_path, width, height) else {
+        return 1
+    }
+    let .Some(br) = connect_demo_bridge(br_path) else {
+        droid_wayland.WaylandClient.close(move wl)
+        return 1
+    }
+
+    let st = DemoState.new(width, height)
+
+    // Commit initial frame immediately so daemon has a non-blank surface ready.
+    let _c0 = draw_and_commit_demo_frame(mut wl, st)
+    st.dirty = false
+
+    run_demo_event_loop(mut wl, mut br, mut st)
 
     br.close()
     droid_wayland.WaylandClient.close(move wl)

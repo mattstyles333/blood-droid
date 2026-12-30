@@ -71,7 +71,9 @@ pub enum BridgeMsg {
 }
 
 pub enum ContainerError {
+    // bandage-ignore-next-line unused-variant -- raised via contextual shorthand `.InvalidState` in supervisor.blood
     InvalidState
+    // bandage-ignore-next-line unused-variant -- raised via contextual shorthand `.NotRunning` in supervisor.blood
     NotRunning
     Denied
     Bridge(str)

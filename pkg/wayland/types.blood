@@ -5,8 +5,6 @@ namespace droid_wayland
 pub enum SurfaceRole {
     None
     Toplevel
-    Popup
-    Subsurface
 }
 
 pub struct SurfaceFrame {
@@ -27,10 +25,8 @@ pub struct PrimaryCapture {
 
 @derive(Copy, Eq)
 pub enum PointerAction {
-    Move
     Down
     Up
-    Axis
 }
 
 @derive(Copy, Eq)
@@ -38,27 +34,30 @@ pub enum TouchAction {
     Down
     Motion
     Up
+    // bandage-ignore-next-line unbuilt-variant -- named by client/demo_client matches; kept for wire input API
     Cancel
 }
 
 @derive(Copy, Eq)
 pub enum InputEvent {
+    // bandage-ignore-next-line unbuilt-variant -- matched by demo_client poll loop; kept for wire input API
     Pointer { action: PointerAction, x: i32, y: i32, button: u32 }
     Touch { action: TouchAction, id: i32, x: i32, y: i32 }
     Key { keycode: u32, pressed: bool }
 }
 
 pub enum WireError {
+    // bandage-ignore-next-line unused-variant -- raised via shorthand `fail .ShortRead` in wire decoders
     ShortRead
-    Overflow
-    InvalidId
     BoundsExceeded
     Protocol(str)
     Sys(droid_sys.SysError)
 }
 
 pub enum CaptureError {
+    // bandage-ignore-next-line unused-variant -- raised via shorthand `fail .EmptyFrame` in PNG capture
     EmptyFrame
+    // bandage-ignore-next-line unused-variant -- raised via shorthand `fail .Encode` in PNG capture
     Encode(str)
     Io(str)
 }

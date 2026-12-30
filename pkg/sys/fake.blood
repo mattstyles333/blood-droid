@@ -34,6 +34,15 @@ fn valid_container_id(id: str) -> bool {
     true
 }
 
+fn fake_shm_read(mut g: FakeState, fd: i32, offset: u64, len: u64) -> Vec<u8> fails { SysError } {
+    let buf = g.shm.get(fd) catch { NotFound => fail .Invalid }
+    let bsize = buf.len()
+    if offset > bsize || len > bsize - offset {
+        fail .Invalid
+    }
+    buf.slice(offset, offset + len)
+}
+
 /// Same checks and channel order as `bd_shm_read_rgba`; `out` already holds the packed length.
 fn fake_rgba(src: Vec<u8>, offset: u64, stride: u32, width: u32, height: u32, format: u32, mut out: Vec<u8>) fails { SysError } {
     let argb = format == 0 || format == 0x34325241
@@ -178,12 +187,7 @@ pub layer Sys.Fake: Sys {
             fail .Invalid
         }
         state.with { g =>
-            let buf = g.shm.get(fd) catch { NotFound => fail .Invalid }
-            let bsize = buf.len()
-            if offset > bsize || len > bsize - offset {
-                fail .Invalid
-            }
-            buf.slice(offset, offset + len)
+            fake_shm_read(mut g, fd, offset, len)?
         }
     }
 
@@ -213,12 +217,7 @@ pub layer Sys.Fake: Sys {
             fail .Invalid
         }
         state.with { g =>
-            let buf = g.shm.get(fd) catch { NotFound => fail .Invalid }
-            let bsize = buf.len()
-            if offset > bsize || len > bsize - offset {
-                fail .Invalid
-            }
-            buf.slice(offset, offset + len)
+            fake_shm_read(mut g, fd, offset, len)?
         }
     }
 
