@@ -1,13 +1,13 @@
 # blood-droid
 
-Standalone, zero-QEMU Blood `0.0.26` Android container runtime and headless APK test driver (Waydroid/LXC alternative).
+Standalone, zero-QEMU Blood `0.0.28` Android container runtime and headless APK test driver (Waydroid/LXC alternative).
 
 ## Layout
 
-- `workspace.blood` — Blood `0.0.26` workspace pinning all 6 packages
+- `workspace.blood` — Blood `0.0.28` workspace pinning all 6 packages
 - `Dockerfile` — SHA-256 pinned multi-stage build (`toolchain` → `check` → `build` → `prove`)
 - `.github/workflows/` — GitHub Actions CI and release; the Docker stages run the same checks locally (`docker build --target prove .`)
-- `tools/blood.sh` — wrapper pinning Blood `0.0.26` and `BLOOD_CC`
+- `tools/blood.sh` — wrapper pinning Blood `0.0.28` and `BLOOD_CC`
 - `pkg/sys` (`droid_sys`) — C Linux syscall shim (`pkg/sys/c/sys_linux.c`, `bd_*`) + `service Sys` (`Sys.Live` + `Sys.Fake`)
 - `pkg/wayland` (`droid_wayland`) — pure-Blood headless Wayland wire server/client (`wl_shm`, `SCM_RIGHTS`, `xdg_wm_base`, `wl_seat`) + PNG capture
 - `pkg/runtime` (`droid_runtime`) — Android container supervisor (`cgroup v2` freeze/thaw, namespaces), bridge & permission firewall
