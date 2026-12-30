@@ -7,7 +7,5 @@ Package {
         Dep { name: "droid_sys" },
         Dep { name: "droid_runtime" },
         Dep { name: "droid_wayland" },
-        Dep { name: "droid_driver" },
-        Dep { name: "verify", source: .Blood },
     ]
 }

@@ -4,6 +4,5 @@ Package {
     deps: [
         Dep { name: "droid_sys" },
         Dep { name: "droid_runtime" },
-        Dep { name: "droid_wayland" },
     ]
 }
