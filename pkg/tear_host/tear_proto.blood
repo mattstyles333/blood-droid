@@ -1,13 +1,6 @@
 // `droid_tear`: Tear protocol v4 JSON-lines helper for `blood-droid`.
 namespace droid_tear
 
-pub const TEAR_PROTOCOL_VERSION: u32 = 4
-
-pub struct TearHello {
-    pub protocol: u32
-    pub host: str
-}
-
 pub fn json_escape(s: str) -> str {
     let out = "\""
     let b = std.bytes.of_str(s)
@@ -35,12 +28,16 @@ pub fn json_escape(s: str) -> str {
     out
 }
 
-pub fn json_get_str(line: str, key: str) -> Option<str> {
+priv fn key_value_start(line: str, key: str) -> Option<u64> {
     let needle = "\""
     needle.push(key)
     needle.push("\":")
     let pos = line.find(needle) catch { NotFound => return .None }
-    let start = pos + needle.len()
+    .Some(pos + needle.len())
+}
+
+pub fn json_get_str(line: str, key: str) -> Option<str> {
+    let .Some(start) = key_value_start(line, key) else { return .None }
     let b = std.bytes.of_str(line)
     let v = b.view_of()
     let i = start
@@ -73,11 +70,7 @@ pub fn json_get_str(line: str, key: str) -> Option<str> {
 }
 
 pub fn json_get_u64(line: str, key: str) -> Option<u64> {
-    let needle = "\""
-    needle.push(key)
-    needle.push("\":")
-    let pos = line.find(needle) catch { NotFound => return .None }
-    let start = pos + needle.len()
+    let .Some(start) = key_value_start(line, key) else { return .None }
     let b = std.bytes.of_str(line)
     let v = b.view_of()
     let i = start
