@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BLOOD="${BLOOD:-${HOME:-}/.blood/toolchains/v0.0.28/blood}"
+BLOOD="${BLOOD:-${HOME:-}/.blood/toolchains/v0.0.30/blood}"
 if [ ! -x "$BLOOD" ]; then
     BLOOD="$(command -v blood || true)"
 fi
 if [ -z "$BLOOD" ]; then
-    echo "error: Blood 0.0.28 not found: install it under ~/.blood/toolchains/v0.0.28, put blood on PATH, or set BLOOD=/path/to/blood" >&2
+    echo "error: Blood 0.0.30 not found: install it under ~/.blood/toolchains/v0.0.30, put blood on PATH, or set BLOOD=/path/to/blood" >&2
     exit 127
 fi
 
